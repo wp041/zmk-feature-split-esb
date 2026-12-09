@@ -6,6 +6,7 @@
 
 #include "common.h"
 #include "app_esb.h"
+#include "diag.h"
 
 #include <zephyr/sys/crc.h>
 #include <zephyr/drivers/uart.h>
@@ -14,11 +15,16 @@
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_SPLIT_ESB_LOG_LEVEL);
 
-void zmk_split_esb_tx(struct zmk_split_esb_state *state) {
+static void zmk_split_esb_tx_body(struct zmk_split_esb_state *state) {
     size_t tx_buf_len = ring_buf_size_get(state->tx_buf);
     // LOG_DBG("tx_buf_len %u, CONFIG_ESB_MAX_PAYLOAD_LENGTH %u", 
     //         tx_buf_len, CONFIG_ESB_MAX_PAYLOAD_LENGTH);
     if (!tx_buf_len || tx_buf_len > CONFIG_ESB_MAX_PAYLOAD_LENGTH) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+        if (tx_buf_len) {
+            zmk_split_esb_diag_inc(DIAG_SKIP_GT48);
+        }
+#endif
         return;
     }
     // Need at least prefix + postfix + meta
@@ -28,6 +34,9 @@ void zmk_split_esb_tx(struct zmk_split_esb_state *state) {
 #endif
     + sizeof(struct esb_msg_meta)
     )) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+        zmk_split_esb_diag_inc(DIAG_SKIP_LT12);
+#endif
         return;
     }
     // LOG_DBG("tx_buf_len: %d", tx_buf_len);
@@ -52,6 +61,9 @@ void zmk_split_esb_tx(struct zmk_split_esb_state *state) {
     size_t meta_offset = claim_len - sizeof(struct esb_msg_meta);
     struct esb_msg_meta meta;
     memcpy(&meta, &buf[meta_offset], sizeof(meta));
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+    zmk_split_esb_diag_on_consume(buf, meta_offset, meta.msg_id, meta.max_retry);
+#endif
 
     app_esb_data_t tx_data = {
         .pipe = state->tx_pipe,
@@ -64,6 +76,16 @@ void zmk_split_esb_tx(struct zmk_split_esb_state *state) {
 
     // LOG_DBG("ESB TX Buf finish %d", claim_len);
     ring_buf_get_finish(state->tx_buf, claim_len);
+}
+
+void zmk_split_esb_tx(struct zmk_split_esb_state *state) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+    zmk_split_esb_diag_consumer_enter();
+    zmk_split_esb_tx_body(state);
+    zmk_split_esb_diag_consumer_exit();
+#else
+    zmk_split_esb_tx_body(state);
+#endif
 }
 
 static K_SEM_DEFINE(esb_cb_sem, 1, 1);
@@ -91,8 +113,15 @@ void zmk_split_esb_cb(app_esb_event_t *event, struct zmk_split_esb_state *state)
                 LOG_WRN("No room to receive (have %d but only space for %d/%d)",
                         event->data_length, ring_buf_space_get(rx_buf), 
                         ring_buf_capacity_get(rx_buf));
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+                zmk_split_esb_diag_rx_noroom(event->pipe, event->data_length);
+#endif
                 break;
             }
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+            zmk_split_esb_diag_rx_put(event->pipe, rx_buf);
+#endif
 
             size_t received = ring_buf_put(rx_buf, event->buf, event->data_length);
             if (received < event->data_length) {
@@ -129,6 +158,9 @@ int zmk_split_esb_get_item(struct ring_buf *rx_buf, uint8_t *env, size_t env_siz
         if (memcmp(&prefix.magic_prefix, &ZMK_SPLIT_ESB_ENVELOPE_MAGIC_PREFIX,
                    sizeof(prefix.magic_prefix)) != 0) {
             LOG_WRN("Multiple prefix mismatches, resetting buffer");
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+            zmk_split_esb_diag_rx_prefix_err(rx_buf);
+#endif
             ring_buf_reset(rx_buf);
 
             // // LOG_WRN("Prefix mismatch, skipping 1 byte to realign");
@@ -144,6 +176,9 @@ int zmk_split_esb_get_item(struct ring_buf *rx_buf, uint8_t *env, size_t env_siz
         if (payload_to_read > env_size) {
             LOG_WRN("Invalid message with payload %d bigger than expected max %d", 
                 payload_to_read, env_size);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+            zmk_split_esb_diag_rx_size_err(payload_to_read, env_size);
+#endif
             ring_buf_reset(rx_buf);
             return -EINVAL;
         }
@@ -176,6 +211,9 @@ int zmk_split_esb_get_item(struct ring_buf *rx_buf, uint8_t *env, size_t env_siz
         if (crc != postfix.crc) {
             LOG_WRN("Data corruption in received peripheral event, resetting buffer (%d vs %d)",
                     crc, postfix.crc);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+            zmk_split_esb_diag_rx_crc_err(env, payload_to_read, crc, (const uint8_t *)&postfix);
+#endif
             return -EINVAL;
         }
 #endif

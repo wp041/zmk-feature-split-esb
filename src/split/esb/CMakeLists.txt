@@ -4,6 +4,7 @@
 zephyr_library()
 
 zephyr_library_sources( common.c )
+zephyr_library_sources_ifdef(CONFIG_ZMK_SPLIT_ESB_DIAG diag.c)
 zephyr_library_sources_ifdef(CONFIG_ZMK_SPLIT_ROLE_CENTRAL  central.c)
 zephyr_library_sources_ifndef(CONFIG_ZMK_SPLIT_ROLE_CENTRAL peripheral.c)
 

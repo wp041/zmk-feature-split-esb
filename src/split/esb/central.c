@@ -29,6 +29,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_SPLIT_ESB_LOG_LEVEL);
 
 #include "app_esb.h"
 #include "common.h"
+#include "diag.h"
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_MSG_POSTFIX_CRC)
 #define TX_BUFFER_SIZE (sizeof(struct esb_command_envelope) + sizeof(struct esb_msg_postfix))
@@ -200,6 +201,9 @@ static int zmk_split_esb_central_init(void) {
     for (int i = 0; i < CONFIG_ESB_PIPE_COUNT; i++) {
         ring_buf_init(&rx_bufs[i], RX_RING_BUF_SIZE, rx_bufs_data[i]);
     }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+    zmk_split_esb_diag_central_init(rx_bufs, CONFIG_ESB_PIPE_COUNT);
+#endif
     int ret = zmk_split_esb_init(APP_ESB_MODE_PRX, zmk_split_esb_on_prx_esb_callback);
     if (ret) {
         LOG_ERR("zmk_split_esb_init failed (err %d)", ret);
@@ -218,8 +222,17 @@ static void process_rx_work_cb(struct k_work *work) {
         struct ring_buf *rx_buf = &state.rx_bufs[pipe];
         while (ring_buf_size_get(rx_buf) > ESB_MSG_EXTRA_SIZE) {
             struct esb_event_envelope env;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+            zmk_split_esb_diag_set_pipe(pipe);
+#endif
             int item_err = zmk_split_esb_get_item(rx_buf, (uint8_t *)&env, 
                                                   sizeof(struct esb_event_envelope));
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+            zmk_split_esb_diag_item_result(pipe, item_err, rx_buf);
+            if (item_err == 0 && zmk_split_esb_diag_on_rx_item(pipe, (uint8_t *)&env)) {
+                continue; /* a diag stats page, not a ZMK event */
+            }
+#endif
             switch (item_err) {
             case 0:
                 if (&esb_central == active_transport) {
@@ -269,6 +282,9 @@ static void process_rx_work_cb(struct k_work *work) {
                 break;
             }
         }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+        zmk_split_esb_diag_pipe_done(pipe, rx_buf);
+#endif
     }
 }
 

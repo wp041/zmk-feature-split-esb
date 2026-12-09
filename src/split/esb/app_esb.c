@@ -5,6 +5,8 @@
  */
 
 #include "app_esb.h"
+#include "diag.h"
+#include <string.h>
 #include <zephyr/drivers/clock_control.h>
 #include <zephyr/drivers/clock_control/nrf_clock_control.h>
 #include <esb.h>
@@ -64,11 +66,33 @@ static uint8_t esb_rf_ch_idx;
 uint8_t esb_rf_ch_hop() {
     esb_rf_ch_idx = ++esb_rf_ch_idx % ARRAY_SIZE(esb_rf_ch);
     LOG_DBG("rf ch: %d", esb_rf_ch[esb_rf_ch_idx]);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+    int set_ret = esb_set_rf_channel(esb_rf_ch[esb_rf_ch_idx]);
+    zmk_split_esb_diag_hop(set_ret);
+#else
     esb_set_rf_channel(esb_rf_ch[esb_rf_ch_idx]);
+#endif
     return esb_rf_ch[esb_rf_ch_idx];
 }
 
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_RF_CH_HOP) */
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+/* Index of the channel in use; 0 is the one the central listens on. */
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_RF_CH_HOP)
+#define DIAG_CH_IDX() (esb_rf_ch_idx)
+#else
+#define DIAG_CH_IDX() 0
+#endif
+/* Diag keeps the msg_id of a queued TX payload in its rssi and pid fields:
+ * ESB does not use rssi for TX and assigns pid itself when it is written. */
+#define DIAG_SET_PAYLOAD_MSG_ID(p, id)                                                             \
+    do {                                                                                           \
+        (p)->rssi = (int8_t)((id) & 0xFF);                                                         \
+        (p)->pid = (uint8_t)((id) >> 8);                                                           \
+    } while (0)
+#define DIAG_PAYLOAD_MSG_ID(p) ((uint16_t)((uint8_t)(p)->rssi | ((uint16_t)(p)->pid << 8)))
+#endif
 
 static app_esb_callback_t m_callback;
 
@@ -181,6 +205,9 @@ static void event_handler(struct esb_evt const *event) {
     switch (event->evt_id) {
         case ESB_EVENT_TX_SUCCESS:
             // LOG_DBG("TX SUCCESS, tx_attempts: %d", event->tx_attempts);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+            zmk_split_esb_diag_tx_success(event->tx_attempts, DIAG_CH_IDX(), m_current_tx_msg_id);
+#endif
             // Clear retry entry for the message that succeeded
             remove_retry_entry_by_msg_id(m_current_tx_msg_id);
             m_current_tx_msg_id = 0;
@@ -191,6 +218,9 @@ static void event_handler(struct esb_evt const *event) {
             break;
         case ESB_EVENT_TX_FAILED:
             // LOG_WRN("TX FAILED, tx_attempts: %d", event->tx_attempts);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+            zmk_split_esb_diag_tx_failed(DIAG_CH_IDX(), m_current_tx_msg_id);
+#endif
             // Check retry count for failed message
             uint8_t retry_left = decrement_retry_by_msg_id(m_current_tx_msg_id);
             LOG_WRN("Retry left for msg %d: %d", m_current_tx_msg_id, retry_left);
@@ -200,11 +230,20 @@ static void event_handler(struct esb_evt const *event) {
             if (retry_left > 0) {
                 struct esb_payload retry_payload;
                 if (get_retry_payload_by_msg_id(m_current_tx_msg_id, &retry_payload)) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+                    DIAG_SET_PAYLOAD_MSG_ID(&retry_payload, m_current_tx_msg_id);
+#endif
                     int requeue_ret = k_msgq_put(&m_msgq_tx_payloads, &retry_payload, K_NO_WAIT);
                     if (requeue_ret == -ENOMSG) {
                         LOG_DBG("Msgq full, cannot re-queue payload from retry table");
                         dispose_msg = true;
                     }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+                    else {
+                        zmk_split_esb_diag_requeue(retry_payload.data, retry_payload.length,
+                                                   m_current_tx_msg_id);
+                    }
+#endif
                 } else {
                     // This should not be called.
                     LOG_ERR("Failed to get payload form retry table for retry");
@@ -212,6 +251,9 @@ static void event_handler(struct esb_evt const *event) {
                 }
             }
             if (dispose_msg) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+                zmk_split_esb_diag_dispose();
+#endif
                 // Clear retry entry for the message that should give up retry
                 remove_retry_entry_by_msg_id(m_current_tx_msg_id);
                 m_current_tx_msg_id = 0;
@@ -236,6 +278,10 @@ static void event_handler(struct esb_evt const *event) {
                 //     rx_payload.pid, rx_payload.pipe, rx_payload.length);
                 uint8_t buf[CONFIG_ESB_MAX_PAYLOAD_LENGTH];
                 memcpy(buf, rx_payload.data, rx_payload.length);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+                zmk_split_esb_diag_rx(rx_payload.pipe, rx_payload.rssi, rx_payload.data,
+                                      rx_payload.length);
+#endif
                 // LOG_DBG("Packet len: %d", rx_payload.length);
                 // LOG_HEXDUMP_INF(buf, rx_payload.length, "rx_payload");
                 m_event.evt_type = APP_ESB_EVT_RX;
@@ -351,6 +397,9 @@ static int pull_packet_from_tx_msgq(void) {
         ret = esb_write_payload(&tx_payload);
 
         if (ret == -ENOMEM) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+            zmk_split_esb_diag_inc(DIAG_WRITE_ENOMEM);
+#endif
             // LOG_WRN("esb_tx_fifo: queue full %d", que_was_fulled);
             // force dequeue, guarding for phantom PRX.
             que_was_fulled++;
@@ -369,6 +418,9 @@ static int pull_packet_from_tx_msgq(void) {
             m_current_tx_msg_id = 0;
 
         } else if (ret) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+            zmk_split_esb_diag_inc(DIAG_TX_ERR_OTHER);
+#endif
             LOG_WRN("esb_write_payload failed (%d)", ret);
             // Check if we should retry before removing
             uint8_t retry_left = get_retry_left_by_msg_id(m_current_tx_msg_id);
@@ -385,8 +437,16 @@ static int pull_packet_from_tx_msgq(void) {
         } else {
             // LOG_DBG("Payload len: %d", tx_payload.length);
             if (m_mode == APP_ESB_MODE_PTX) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+                zmk_split_esb_diag_set_inflight(tx_payload.data, tx_payload.length,
+                                                DIAG_PAYLOAD_MSG_ID(&tx_payload));
+#endif
                 esb_ret = esb_start_tx();
                 if (esb_ret == -EBUSY) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+                    /* written to the ESB FIFO but left in the msgq: it will be written again */
+                    zmk_split_esb_diag_inc(DIAG_WRITE_BUSY);
+#endif
                     LOG_DBG("ESB busy, will retry on next event");
                     return -EBUSY;
                 } else if (esb_ret == -ENODATA) {
@@ -397,7 +457,20 @@ static int pull_packet_from_tx_msgq(void) {
                     return esb_ret;
                 }
             }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+            {
+                /* peek and get are separate steps: check they returned the same item */
+                struct esb_payload got;
+                int get_ret = k_msgq_get(&m_msgq_tx_payloads, &got, K_NO_WAIT);
+                if (get_ret != 0 || got.length != tx_payload.length ||
+                    memcmp(got.data, tx_payload.data, got.length) != 0 ||
+                    DIAG_PAYLOAD_MSG_ID(&got) != DIAG_PAYLOAD_MSG_ID(&tx_payload)) {
+                    zmk_split_esb_diag_inc(DIAG_PEEK_GET_MISMATCH);
+                }
+            }
+#else
             k_msgq_get(&m_msgq_tx_payloads, &tx_payload, K_NO_WAIT);
+#endif
             // LOG_INF("TX evt_msg_id: %d", m_current_tx_msg_id);
             que_was_fulled = 0;
         }
@@ -467,6 +540,9 @@ int zmk_split_esb_send(app_esb_data_t *tx_packet) {
 #endif
     memcpy(tx_payload.data, tx_packet->data, tx_packet->len);
     tx_payload.length = tx_packet->len;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+    DIAG_SET_PAYLOAD_MSG_ID(&tx_payload, tx_packet->msg_id);
+#endif
     if (!tx_payload.length) {
         LOG_WRN("bypass queuing null payload");
         return 0;
@@ -478,8 +554,17 @@ int zmk_split_esb_send(app_esb_data_t *tx_packet) {
         if (idx >= 0) {
             m_current_tx_msg_id = tx_packet->msg_id;
         }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+        else {
+            zmk_split_esb_diag_inc(DIAG_RETRY_ADD_FAIL);
+        }
+        zmk_split_esb_diag_msgq_level(k_msgq_num_used_get(&m_msgq_tx_payloads));
+#endif
         m_msgq_full_last_time = 0;
     } else if (ret == -ENOMSG) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+        zmk_split_esb_diag_msgq_full(tx_payload.data, tx_payload.length);
+#endif
         uint32_t now = k_uptime_get_32();
         if (!m_msgq_full_last_time) {
             m_msgq_full_last_time = now;
@@ -487,6 +572,9 @@ int zmk_split_esb_send(app_esb_data_t *tx_packet) {
         if (now - m_msgq_full_last_time > CONFIG_ZMK_SPLIT_ESB_MSGQ_FULL_TIMEOUT_MS) {
             LOG_WRN("Msgq full for %dms, clearing msgq and retry table", 
                 CONFIG_ZMK_SPLIT_ESB_MSGQ_FULL_TIMEOUT_MS);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+            zmk_split_esb_diag_inc(DIAG_MSGQ_PURGE);
+#endif
             k_msgq_purge(&m_msgq_tx_payloads);
             clear_retry_table();
             m_current_tx_msg_id = 0;
@@ -503,6 +591,24 @@ int zmk_split_esb_send(app_esb_data_t *tx_packet) {
     }
     return ret;
 }
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+/* Retry table slots in use (msg_id set, or retries left on a zero id). */
+uint16_t zmk_split_esb_diag_retry_used(void) {
+    uint16_t n = 0;
+    for (int i = 0; i < CONFIG_ZMK_SPLIT_ESB_PROTO_MSGQ_ITEMS; i++) {
+        if (m_retry_table[i].msg_id != 0 || m_retry_table[i].max != 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Nothing queued for the radio and nothing in the air. */
+bool zmk_split_esb_diag_radio_quiet(void) {
+    return m_active && k_msgq_num_used_get(&m_msgq_tx_payloads) == 0 && esb_is_idle();
+}
+#endif
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_USE_TIMESLOT)
 static int app_esb_suspend(void) {

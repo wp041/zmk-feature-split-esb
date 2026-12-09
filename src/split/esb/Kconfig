@@ -160,6 +160,26 @@ config ZMK_SPLIT_ESB_TIMESLOT_REQ_EARLIEST_MARGIN
     int "Margin to submit a new MPSL timeslot request (default 2ms)"
     default 2000
 
+config ZMK_SPLIT_ESB_DIAG
+    bool "Transport diagnostics (counters, sequence numbers, stats pages, central log)"
+    default n
+    help
+        Observation only. Peripherals count what the transport does, stamp a
+        sequence number into each event and send their counters to the
+        central as stats pages; the central checks the numbering, classifies
+        corrupted data and logs key events, stalls and summaries.
+        Enable it on the central and on every peripheral together.
+
+config ZMK_SPLIT_ESB_DIAG_SUMMARY_INTERVAL_MS
+    int "Central: interval between diagnostic summaries"
+    default 10000
+    depends on ZMK_SPLIT_ESB_DIAG
+
+config ZMK_SPLIT_ESB_DIAG_PAGE_INTERVAL_MS
+    int "Peripheral: interval between stats pages"
+    default 625
+    depends on ZMK_SPLIT_ESB_DIAG
+
 module = ZMK_SPLIT_ESB
 module-str = ZMK_SPLIT_ESB
 source "${ZEPHYR_BASE}/subsys/logging/Kconfig.template.log_config"
