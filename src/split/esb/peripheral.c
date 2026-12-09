@@ -119,20 +119,15 @@ split_peripheral_esb_report_event(const struct zmk_split_transport_peripheral_ev
                         + sizeof(peripheral_id)
                         + sizeof(enum zmk_split_transport_peripheral_event_type);
 
-    if (ring_buf_space_get(&tx_buf) < ESB_MSG_EXTRA_SIZE + payload_size) {
-        LOG_WRN("No room to send event to the central (have %d but only space for %d/%d)",
-                ESB_MSG_EXTRA_SIZE + payload_size, ring_buf_space_get(&tx_buf),
-                ring_buf_capacity_get(&tx_buf));
-        ring_buf_reset(&tx_buf);
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
-        zmk_split_esb_diag_inc(DIAG_NOROOM_RESET);
-#endif
-        return -ENOSPC;
+    /* 0: zmk_split_esb_tx_put() takes the next sequence number as the msg_id
+     * and stamps it into the envelope */
+    uint16_t evt_msg_id = 0;
+#else
+    static uint16_t evt_msg_id = 0;
+    if (++evt_msg_id >= UINT16_MAX - 1000) {
+        evt_msg_id = 1;
     }
-
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
-    /* same numbering as below, taken before the envelope so it can be stamped in */
-    uint16_t evt_msg_id = zmk_split_esb_diag_next_seq();
 #endif
 
     struct esb_event_envelope env = {.prefix = {
@@ -148,54 +143,29 @@ split_peripheral_esb_report_event(const struct zmk_split_transport_peripheral_ev
     // LOG_HEXDUMP_DBG(&env, evt_env_len, "ota payload");
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
-    zmk_split_esb_diag_stamp_seq((uint8_t *)&env, evt_msg_id);
     int diag_slot = zmk_split_esb_diag_prod_enter();
 #endif
 
-    size_t put = ring_buf_put(&tx_buf, (uint8_t *)&env, evt_env_len);
-    if (put != evt_env_len) {
-        LOG_WRN("Failed to put the whole message (%d vs %d)", put, evt_env_len);
-    }
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
-    zmk_split_esb_diag_prod_stage(diag_slot, DIAG_STAGE_AFTER_ENV);
-#endif
-
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_MSG_POSTFIX_CRC)
-    struct esb_msg_postfix postfix = {.crc = crc32_ieee((void *)&env, evt_env_len)};
-
-    put = ring_buf_put(&tx_buf, (uint8_t *)&postfix, sizeof(postfix));
-    if (put != sizeof(postfix)) {
-        LOG_WRN("Failed to put the postfix (%d vs %d)", put, sizeof(postfix));
-    }
-    // LOG_HEXDUMP_DBG(&postfix, sizeof(postfix), "postfix");
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
-    zmk_split_esb_diag_prod_stage(diag_slot, DIAG_STAGE_AFTER_CRC);
-#endif
-#endif
-
-#if !IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
-    static uint16_t evt_msg_id = 0;
-    if (++evt_msg_id >= UINT16_MAX - 1000) {
-        evt_msg_id = 1;
-    }
-#endif
-    // LOG_INF("evt_msg_id: %d", evt_msg_id);
-
     uint8_t max_retry = get_retry_count(event);
-    struct esb_msg_meta meta = {.msg_id = evt_msg_id, .max_retry = max_retry};
+    int ret = zmk_split_esb_tx_put(&state, (uint8_t *)&env, evt_env_len, evt_msg_id, max_retry);
 
-    put = ring_buf_put(&tx_buf, (uint8_t *)&meta, sizeof(meta));
-    if (put != sizeof(meta)) {
-        LOG_WRN("Failed to put the meta (%d vs %d)", put, sizeof(meta));
-    }
-    // LOG_HEXDUMP_DBG(&meta, sizeof(meta), "meta");
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
     zmk_split_esb_diag_prod_exit(diag_slot, ring_buf_size_get(&tx_buf));
 #endif
 
+    if (ret == -ENOSPC) {
+        /* drop only this event; the ones already waiting stay */
+        LOG_WRN("No room to send event to the central (have %d but only space for %d/%d)",
+                ESB_MSG_EXTRA_SIZE + payload_size, ring_buf_space_get(&tx_buf),
+                ring_buf_capacity_get(&tx_buf));
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+        zmk_split_esb_diag_inc(DIAG_NOROOM_RESET);
+#endif
+    }
+
     begin_tx();
 
-    return 0;
+    return ret;
 }
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
@@ -289,10 +259,14 @@ SYS_INIT(zmk_split_esb_peripheral_init, APPLICATION, CONFIG_KERNEL_INIT_PRIORITY
 static void process_rx_work_cb(struct k_work *work) {
     for (int pipe = 0; pipe < CONFIG_ESB_PIPE_COUNT; pipe++) {
         struct ring_buf *rx_buf = &state.rx_bufs[pipe];
-        while (ring_buf_size_get(rx_buf) > ESB_MSG_EXTRA_SIZE) {
+        while (!ring_buf_is_empty(rx_buf)) {
             struct esb_command_envelope env;
             int item_err = zmk_split_esb_get_item(rx_buf, (uint8_t *)&env,
                                                   sizeof(struct esb_command_envelope));
+            if (item_err == -EAGAIN) {
+                /* the rest has not arrived yet; the next RX submits this work again */
+                break;
+            }
             switch (item_err) {
             case 0:
                 if (env.payload.cmd.type == ZMK_SPLIT_TRANSPORT_CENTRAL_CMD_TYPE_POLL_EVENTS) {

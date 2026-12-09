@@ -15,77 +15,140 @@
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_SPLIT_ESB_LOG_LEVEL);
 
-static void zmk_split_esb_tx_body(struct zmk_split_esb_state *state) {
-    size_t tx_buf_len = ring_buf_size_get(state->tx_buf);
-    // LOG_DBG("tx_buf_len %u, CONFIG_ESB_MAX_PAYLOAD_LENGTH %u", 
-    //         tx_buf_len, CONFIG_ESB_MAX_PAYLOAD_LENGTH);
-    if (!tx_buf_len || tx_buf_len > CONFIG_ESB_MAX_PAYLOAD_LENGTH) {
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
-        if (tx_buf_len) {
-            zmk_split_esb_diag_inc(DIAG_SKIP_GT48);
-        }
-#endif
-        return;
-    }
-    // Need at least prefix + postfix + meta
-    if (tx_buf_len < (sizeof(struct esb_msg_prefix) 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_MSG_POSTFIX_CRC)
-    + sizeof(struct esb_msg_postfix) 
+#define ESB_MSG_POSTFIX_SIZE sizeof(struct esb_msg_postfix)
+#else
+#define ESB_MSG_POSTFIX_SIZE 0
 #endif
-    + sizeof(struct esb_msg_meta)
-    )) {
+
+/* Largest message in a TX ring: what goes over the air, then the meta. */
+#define ESB_TX_MSG_MAX (CONFIG_ESB_MAX_PAYLOAD_LENGTH + sizeof(struct esb_msg_meta))
+
+/* Guards every TX ring. A message is put in whole and taken out whole under
+ * it, so the ESB event ISR can never see a message that is half written. */
+static struct k_spinlock tx_ring_lock;
+
+int zmk_split_esb_tx_put(struct zmk_split_esb_state *state, uint8_t *env, size_t env_len,
+                         uint16_t msg_id, uint8_t max_retry) {
+    uint8_t msg[ESB_TX_MSG_MAX];
+    size_t len = env_len + ESB_MSG_POSTFIX_SIZE + sizeof(struct esb_msg_meta);
+
+    if (env_len < sizeof(struct esb_msg_prefix) || len > sizeof(msg)) {
+        LOG_WRN("Message too large to send (%u)", (unsigned int)len);
+        return -EMSGSIZE;
+    }
+
+    int ret = 0;
+    k_spinlock_key_t key = k_spin_lock(&tx_ring_lock);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+    if (msg_id == 0) {
+        /* Number the message here, under the lock, so the numbers enter the
+         * ring in order even when two threads send at once. A message
+         * dropped below keeps its number, so the central sees the gap. */
+        msg_id = zmk_split_esb_diag_next_seq();
+        zmk_split_esb_diag_stamp_seq(env, msg_id);
+    }
+#endif
+    if (ring_buf_space_get(state->tx_buf) < len) {
+        ret = -ENOSPC;
+    } else {
+        memcpy(msg, env, env_len);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_MSG_POSTFIX_CRC)
+        struct esb_msg_postfix postfix = {.crc = crc32_ieee(env, env_len)};
+        memcpy(&msg[env_len], &postfix, sizeof(postfix));
+#endif
+        struct esb_msg_meta meta = {.msg_id = msg_id, .max_retry = max_retry};
+        memcpy(&msg[env_len + ESB_MSG_POSTFIX_SIZE], &meta, sizeof(meta));
+        ring_buf_put(state->tx_buf, msg, len);
+    }
+    k_spin_unlock(&tx_ring_lock, key);
+    return ret;
+}
+
+/* Takes the message at the head of the TX ring into buf. Returns its length
+ * (envelope, postfix and meta), 0 if the ring holds no whole message, or
+ * -EINVAL if the ring does not start with a message (the ring is then
+ * emptied). Called with tx_ring_lock held. */
+static int take_message_locked(struct ring_buf *tx_buf, uint8_t *buf, size_t buf_size) {
+    uint32_t used = ring_buf_size_get(tx_buf);
+    struct esb_msg_prefix prefix;
+
+    if (used == 0) {
+        return 0;
+    }
+    if (used < sizeof(prefix)) {
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
         zmk_split_esb_diag_inc(DIAG_SKIP_LT12);
 #endif
-        return;
+        return 0;
     }
-    // LOG_DBG("tx_buf_len: %d", tx_buf_len);
-
-    uint8_t buf[CONFIG_ESB_MAX_PAYLOAD_LENGTH];
-    size_t claim_len = 0;
-    while (claim_len < tx_buf_len) {
-        uint8_t *b;
-        uint32_t buf_len = ring_buf_get_claim(state->tx_buf, &b, tx_buf_len - claim_len);
-        if (buf_len <= 0) {
-            break;
-        }
-        memcpy(&buf[claim_len], b, buf_len);
-        claim_len += buf_len;
+    ring_buf_peek(tx_buf, (uint8_t *)&prefix, sizeof(prefix));
+    if (memcmp(prefix.magic_prefix, ZMK_SPLIT_ESB_ENVELOPE_MAGIC_PREFIX,
+               sizeof(prefix.magic_prefix)) != 0) {
+        LOG_WRN("TX ring does not start with a message, resetting it");
+        ring_buf_reset(tx_buf);
+        return -EINVAL;
     }
-    if (claim_len <= 0) {
-        return;
+    size_t len = sizeof(prefix) + prefix.payload_size + ESB_MSG_POSTFIX_SIZE +
+                 sizeof(struct esb_msg_meta);
+    if (len > buf_size) {
+        LOG_WRN("TX ring message too large (%u), resetting it", (unsigned int)len);
+        ring_buf_reset(tx_buf);
+        return -EINVAL;
     }
-    // LOG_DBG("tx_buf_len: %d, claim_len: %d", tx_buf_len, claim_len);
-    // LOG_HEXDUMP_DBG(buf, claim_len, "buf");
-
-    size_t meta_offset = claim_len - sizeof(struct esb_msg_meta);
-    struct esb_msg_meta meta;
-    memcpy(&meta, &buf[meta_offset], sizeof(meta));
+    if (used < len) {
+        /* puts are whole messages, so this is not expected */
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
-    zmk_split_esb_diag_on_consume(buf, meta_offset, meta.msg_id, meta.max_retry);
+        zmk_split_esb_diag_inc(DIAG_SKIP_LT12);
 #endif
-
-    app_esb_data_t tx_data = {
-        .pipe = state->tx_pipe,
-        .data = buf,
-        .len = meta_offset,
-        .msg_id = meta.msg_id,
-        .max_retry = meta.max_retry
-    };
-    zmk_split_esb_send(&tx_data); // callback > zmk_split_esb_cb()
-
-    // LOG_DBG("ESB TX Buf finish %d", claim_len);
-    ring_buf_get_finish(state->tx_buf, claim_len);
+        return 0;
+    }
+    ring_buf_get(tx_buf, buf, len);
+    return len;
 }
 
 void zmk_split_esb_tx(struct zmk_split_esb_state *state) {
+    uint8_t buf[ESB_TX_MSG_MAX];
+    k_spinlock_key_t key = k_spin_lock(&tx_ring_lock);
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
     zmk_split_esb_diag_consumer_enter();
-    zmk_split_esb_tx_body(state);
-    zmk_split_esb_diag_consumer_exit();
-#else
-    zmk_split_esb_tx_body(state);
 #endif
+
+    /* Move whole messages, oldest first, while the radio queue has room. One
+     * message becomes one ESB payload. At most a few per call, to keep the
+     * time with interrupts locked short: every TX result calls this again. */
+    for (int n = 0; n < 8 && zmk_split_esb_tx_room() > 0; n++) {
+        int len = take_message_locked(state->tx_buf, buf, sizeof(buf));
+        if (len <= 0) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+            if (len < 0) {
+                zmk_split_esb_diag_inc(DIAG_BAD_START);
+            }
+#endif
+            break;
+        }
+
+        size_t meta_offset = len - sizeof(struct esb_msg_meta);
+        struct esb_msg_meta meta;
+        memcpy(&meta, &buf[meta_offset], sizeof(meta));
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+        zmk_split_esb_diag_on_consume(buf, meta_offset, meta.msg_id, meta.max_retry);
+#endif
+
+        app_esb_data_t tx_data = {
+            .pipe = state->tx_pipe,
+            .data = buf,
+            .len = meta_offset,
+            .msg_id = meta.msg_id,
+            .max_retry = meta.max_retry
+        };
+        zmk_split_esb_send(&tx_data);
+    }
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+    zmk_split_esb_diag_consumer_exit();
+#endif
+    k_spin_unlock(&tx_ring_lock, key);
 }
 
 static K_SEM_DEFINE(esb_cb_sem, 1, 1);

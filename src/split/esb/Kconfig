@@ -65,6 +65,16 @@ config ZMK_SPLIT_ESB_RF_CH_HOP
       RX data, allowing the link to recover from interference
       without disconnecting.
 
+config ZMK_SPLIT_ESB_RF_CH
+    int "RF channel when hopping is off (2400 MHz + value, -1: ESB driver default)"
+    default -1
+    range -1 80
+    help
+      Used when ZMK_SPLIT_ESB_RF_CH_HOP is disabled. Set the same value on
+      the central and on every peripheral. With hopping enabled the link
+      starts on ZMK_SPLIT_ESB_RF_CH_HOP_CH_MIN, and the central never leaves
+      it (it cannot change channel while it is receiving).
+
 config ZMK_SPLIT_ESB_RF_CH_HOP_CH_MIN
     int "Minimum of RF channel offset for 2Mbps ESB (2400 MHz + value)"
     default 5
@@ -164,10 +174,13 @@ config ZMK_SPLIT_ESB_DIAG
     bool "Transport diagnostics (counters, sequence numbers, stats pages, central log)"
     default n
     help
-        Observation only. Peripherals count what the transport does, stamp a
-        sequence number into each event and send their counters to the
-        central as stats pages; the central checks the numbering, classifies
-        corrupted data and logs key events, stalls and summaries.
+        Peripherals count what the transport does, stamp a sequence number
+        into each event and send their counters to the central as stats
+        pages; the central checks the numbering, classifies corrupted data
+        and logs key events, stalls and summaries.
+        The central also uses the numbering: it drops a message that arrives
+        twice, and it skips the auto-heal re-press when no message from that
+        peripheral went missing since the key was pressed.
         Enable it on the central and on every peripheral together.
 
 config ZMK_SPLIT_ESB_DIAG_SUMMARY_INTERVAL_MS

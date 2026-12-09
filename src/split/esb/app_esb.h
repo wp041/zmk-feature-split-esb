@@ -57,4 +57,7 @@ int zmk_split_esb_set_enable(bool enabled);
 
 int zmk_split_esb_send(app_esb_data_t *tx_packet);
 
+/* Free slots in the queue zmk_split_esb_send() puts messages into. */
+uint32_t zmk_split_esb_tx_room(void);
+
 #endif

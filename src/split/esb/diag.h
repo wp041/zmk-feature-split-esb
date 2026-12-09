@@ -5,10 +5,13 @@
  *
  * ESB split diagnostics (CONFIG_ZMK_SPLIT_ESB_DIAG).
  *
- * Observation only: counts what the transport does, stamps a per-peripheral
- * sequence number into bytes that ZMK does not use, relays the peripheral
- * counters to the central as "stats pages" and logs on the central.
- * Framing, retry, channel hopping and auto-heal behave as without diag.
+ * Counts what the transport does, stamps a per-peripheral sequence number
+ * into bytes that ZMK does not use, relays the peripheral counters to the
+ * central as "stats pages" and logs on the central.
+ * Two things change behaviour on the central: a message that arrives a
+ * second time (same sequence number and same bytes) is dropped, and the
+ * auto-heal re-press is skipped when no message from that half went missing
+ * since the key was pressed (see ESB_DIAG_RX_*).
  */
 
 #pragma once
@@ -43,7 +46,7 @@ enum esb_diag_ctr {
     DIAG_ATT_5_7,
     DIAG_ATT_8P,
     /* page 2: app level retry after TX_FAILED (app_esb.c) */
-    DIAG_REQUEUE,
+    DIAG_REQUEUE, /* the failed packet was sent again as it is */
     DIAG_FAIL_WRONG_ID,
     DIAG_DISPOSE,
     DIAG_LOST_INFLIGHT_KEY,
@@ -59,9 +62,9 @@ enum esb_diag_ctr {
     DIAG_BAD_START,
     DIAG_FAKE_META,
     DIAG_SKIP_GT48,
-    DIAG_SKIP_LT12,
+    DIAG_SKIP_LT12, /* the TX ring held only part of a message */
     /* page 5: drops before the radio */
-    DIAG_NOROOM_RESET,
+    DIAG_NOROOM_RESET, /* an event was dropped: the TX ring was full */
     DIAG_MSGQ_FULL,
     DIAG_MSGQ_FULL_KEY,
     DIAG_MSGQ_PURGE,
@@ -85,7 +88,7 @@ enum esb_diag_ctr {
     DIAG_RETRY_ADD_FAIL,
     DIAG_TX_ERR_OTHER,
     /* page 9: gauges (not counters) */
-    DIAG_G_RETRY_USED,
+    DIAG_G_RETRY_USED, /* most times one message was sent again */
     DIAG_G_MSGQ_HWM,
     DIAG_G_OUTAGE_MAX_MS,
     DIAG_G_RING_HWM,
@@ -145,7 +148,12 @@ void zmk_split_esb_diag_rx_crc_err(const uint8_t *env, size_t env_len, uint32_t 
                                    const uint8_t *postfix);
 void zmk_split_esb_diag_item_result(uint8_t pipe, int err, struct ring_buf *rx_buf);
 void zmk_split_esb_diag_pipe_done(uint8_t pipe, struct ring_buf *rx_buf);
-/* Returns true if the item was a diag stats page (must not reach ZMK). */
-bool zmk_split_esb_diag_on_rx_item(uint8_t pipe, const uint8_t *env);
+/* zmk_split_esb_diag_on_rx_item() result bits */
+/* A diag stats page, or a copy of a message already handled: must not reach ZMK. */
+#define ESB_DIAG_RX_CONSUMED BIT(0)
+/* A press of a key that is already down, and every message from that half
+ * since that key went down has arrived: its release was not lost. */
+#define ESB_DIAG_RX_REPRESS_REDUNDANT BIT(1)
+int zmk_split_esb_diag_on_rx_item(uint8_t pipe, const uint8_t *env);
 
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG) */

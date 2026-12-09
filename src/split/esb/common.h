@@ -65,6 +65,14 @@ struct zmk_split_esb_state {
     struct ring_buf *rx_bufs;
 };
 
+/* Puts one message (the envelope, its postfix and the meta) into the TX ring
+ * in one piece. Returns -ENOSPC, without touching the ring, if it is full.
+ * With CONFIG_ZMK_SPLIT_ESB_DIAG, msg_id 0 means: take the next sequence
+ * number as msg_id and stamp it into the (event) envelope. */
+int zmk_split_esb_tx_put(struct zmk_split_esb_state *state, uint8_t *env, size_t env_len,
+                         uint16_t msg_id, uint8_t max_retry);
+
+/* Moves whole messages from the TX ring to the radio queue. */
 void zmk_split_esb_tx(struct zmk_split_esb_state *state);
 
 void zmk_split_esb_cb(app_esb_event_t *event, struct zmk_split_esb_state *state);

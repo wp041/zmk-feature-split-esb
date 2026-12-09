@@ -86,14 +86,6 @@ static int split_central_esb_send_command(uint8_t source,
                         + sizeof(source)
                         + sizeof(enum zmk_split_transport_central_command_type);
 
-    if (ring_buf_space_get(&tx_buf) < ESB_MSG_EXTRA_SIZE + payload_size) {
-        LOG_WRN("No room to send command to the peripheral %d (have %d but only space for %d/%d)", 
-                source, ESB_MSG_EXTRA_SIZE + payload_size, ring_buf_space_get(&tx_buf),
-                ring_buf_capacity_get(&tx_buf));
-        ring_buf_reset(&tx_buf);
-        return -ENOSPC;
-    }
-
     struct esb_command_envelope env = {.prefix = {
                                             .magic_prefix = ZMK_SPLIT_ESB_ENVELOPE_MAGIC_PREFIX,
                                             .payload_size = payload_size,
@@ -106,20 +98,6 @@ static int split_central_esb_send_command(uint8_t source,
     size_t cmd_env_len = sizeof(env.prefix) + payload_size;
     // LOG_HEXDUMP_DBG(&env, cmd_env_len, "Payload");
 
-    size_t put = ring_buf_put(&tx_buf, (uint8_t *)&env, cmd_env_len);
-    if (put != cmd_env_len) {
-        LOG_WRN("Failed to put the whole message (%d vs %d)", put, cmd_env_len);
-    }
-
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_MSG_POSTFIX_CRC)
-    struct esb_msg_postfix postfix = {.crc = crc32_ieee((void *)&env, cmd_env_len)};
-
-    put = ring_buf_put(&tx_buf, (uint8_t *)&postfix, sizeof(postfix));
-    if (put != sizeof(postfix)) {
-        LOG_WRN("Failed to put the postfix (%d vs %d)", put, sizeof(postfix));
-    }
-#endif
-
     static uint16_t cmd_msg_id = 0;
     if (++cmd_msg_id >= UINT16_MAX - 1000) {
         cmd_msg_id = 1;
@@ -127,18 +105,19 @@ static int split_central_esb_send_command(uint8_t source,
     // LOG_INF("cmd_msg_id: %d", cmd_msg_id);
 
     uint8_t max_retry = CONFIG_ZMK_SPLIT_ESB_RETRY_CMD;
-    struct esb_msg_meta meta = {.msg_id = cmd_msg_id, .max_retry = max_retry};
-
-    put = ring_buf_put(&tx_buf, (uint8_t *)&meta, sizeof(meta));
-    if (put != sizeof(meta)) {
-        LOG_WRN("Failed to put the meta (%d vs %d)", put, sizeof(meta));
+    int ret = zmk_split_esb_tx_put(&state, (uint8_t *)&env, cmd_env_len, cmd_msg_id, max_retry);
+    if (ret == -ENOSPC) {
+        /* drop only this command; the ones already waiting stay */
+        LOG_WRN("No room to send command to the peripheral %d (have %d but only space for %d/%d)",
+                source, ESB_MSG_EXTRA_SIZE + payload_size, ring_buf_space_get(&tx_buf),
+                ring_buf_capacity_get(&tx_buf));
     }
 
     state.tx_pipe = source % CONFIG_ESB_PIPE_COUNT;
 
     begin_tx();
 
-    return 0;
+    return ret;
 }
 
 void zmk_split_esb_on_prx_esb_callback(app_esb_event_t *event) {
@@ -217,11 +196,53 @@ SYS_INIT(zmk_split_esb_central_init, APPLICATION, CONFIG_KERNEL_INIT_PRIORITY_DE
 
 extern const struct zmk_split_transport_central *active_transport;
 
+/* Handles a key position event before it reaches ZMK. Returns false if the
+ * event must not reach ZMK. diag_rx is what the diagnostics found (0 without
+ * them). */
+static bool auto_heal_key_event(uint8_t source, const struct zmk_split_transport_peripheral_event *ev,
+                                int diag_rx) {
+    static uint8_t key_pos_states[(CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX + 8) / 8];
+    uint8_t pressed = ev->data.key_position_event.pressed;
+    uint8_t position = ev->data.key_position_event.position;
+
+    if (position >= CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX) {
+        return true;
+    }
+    if (!pressed) {
+        key_pos_states[position / 8] &= ~(1 << (position % 8));
+        return true;
+    }
+    if ((key_pos_states[position / 8] >> (position % 8)) & 1) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+        if (diag_rx & ESB_DIAG_RX_REPRESS_REDUNDANT) {
+            /* Every message from this half since this key went down has
+             * arrived, so its release was not lost: the key is still down and
+             * this press adds nothing. Releasing and pressing it again here
+             * would type the key twice. */
+            LOG_WRN("re-pressing ignored (nothing lost since the press), key %d", position);
+            return false;
+        }
+#endif
+        LOG_WRN("re-pressing detected, inject release event");
+        struct zmk_position_state_changed state_ev = {
+            .source = source,
+            .position = position,
+            .state = false,
+            .timestamp = k_uptime_get()
+        };
+        raise_zmk_position_state_changed(state_ev);
+        k_sleep(K_MSEC(1));
+    }
+    key_pos_states[position / 8] |= 1 << (position % 8);
+    return true;
+}
+
 static void process_rx_work_cb(struct k_work *work) {
     for (int pipe = 0; pipe < CONFIG_ESB_PIPE_COUNT; pipe++) {
         struct ring_buf *rx_buf = &state.rx_bufs[pipe];
-        while (ring_buf_size_get(rx_buf) > ESB_MSG_EXTRA_SIZE) {
+        while (!ring_buf_is_empty(rx_buf)) {
             struct esb_event_envelope env;
+            int diag_rx = 0;
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
             zmk_split_esb_diag_set_pipe(pipe);
 #endif
@@ -229,48 +250,28 @@ static void process_rx_work_cb(struct k_work *work) {
                                                   sizeof(struct esb_event_envelope));
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
             zmk_split_esb_diag_item_result(pipe, item_err, rx_buf);
-            if (item_err == 0 && zmk_split_esb_diag_on_rx_item(pipe, (uint8_t *)&env)) {
-                continue; /* a diag stats page, not a ZMK event */
+            if (item_err == 0) {
+                diag_rx = zmk_split_esb_diag_on_rx_item(pipe, (uint8_t *)&env);
+                if (diag_rx & ESB_DIAG_RX_CONSUMED) {
+                    continue; /* a diag stats page, or a copy of a message already handled */
+                }
             }
 #endif
+            if (item_err == -EAGAIN) {
+                /* The rest of this message has not arrived yet. Leave it in the
+                 * ring: the next RX submits this work again. */
+                break;
+            }
             switch (item_err) {
             case 0:
-                if (&esb_central == active_transport) {
-
-                    static uint8_t key_pos_states[(CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX + 8) / 8];
-                    struct zmk_split_transport_peripheral_event ev = env.payload.event;
-
-                    if (ev.type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT) {
-
-                        uint8_t pressed = ev.data.key_position_event.pressed;
-                        uint8_t position = ev.data.key_position_event.position;
-
-                        if (position < CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX) {
-                            if (pressed) {
-                                if ((key_pos_states[position / 8] >> (position % 8)) & 1) {
-                                    LOG_WRN("re-pressing detected, inject release event");
-                                    struct zmk_position_state_changed state_ev = {
-                                        .source = env.payload.source,
-                                        .position = position,
-                                        .state = !pressed,
-                                        .timestamp = k_uptime_get()
-                                    };
-                                    raise_zmk_position_state_changed(state_ev);
-                                    k_sleep(K_MSEC(1));
-                                }
-                                key_pos_states[position / 8] |= 1 << (position % 8);
-                            } else {
-                                key_pos_states[position / 8] &= ~(1 << (position % 8));
-                            }
-                        }
-
-                    }
+                if (&esb_central == active_transport &&
+                    env.payload.event.type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT &&
+                    !auto_heal_key_event(env.payload.source, &env.payload.event, diag_rx)) {
+                    break;
                 }
 
                 zmk_split_transport_central_peripheral_event_handler(
                     &esb_central, env.payload.source, env.payload.event);
-                break;
-            case -EAGAIN:
                 break;
             case -EINVAL:
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_RF_CH_HOP)

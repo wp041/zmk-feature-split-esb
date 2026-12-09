@@ -12,6 +12,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/crc.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/logging/log.h>
 
@@ -68,6 +69,13 @@ static void gauge_max(enum esb_diag_ctr g, uint32_t v) {
         }
         cur = atomic_get(&ctrs[g]);
     }
+}
+
+/* Milliseconds from stamp to now. Stamps are taken as k_uptime_get_32() | 1
+ * (nonzero means "set"), which can put them 1 ms after now. */
+static uint32_t ms_between(uint32_t now, uint32_t stamp) {
+    int32_t d = (int32_t)(now - stamp);
+    return d > 0 ? (uint32_t)d : 0;
 }
 
 static bool has_magic(const uint8_t *b, size_t len) {
@@ -256,7 +264,8 @@ void zmk_split_esb_diag_on_consume(const uint8_t *buf, size_t len, uint16_t msg_
     }
     uint16_t last = (uint16_t)atomic_get(&last_issued_seq);
     uint32_t behind = ((uint32_t)last + ESB_DIAG_SEQ_MOD - msg_id) % ESB_DIAG_SEQ_MOD;
-    if (!legit_retry(max_retry) || msg_id == 0 || msg_id > ESB_DIAG_SEQ_MOD || behind > 64) {
+    /* the TX ring and the radio queue hold up to ~130 messages between them */
+    if (!legit_retry(max_retry) || msg_id == 0 || msg_id > ESB_DIAG_SEQ_MOD || behind > 1024) {
         zmk_split_esb_diag_inc(DIAG_FAKE_META);
     }
 }
@@ -293,7 +302,7 @@ void zmk_split_esb_diag_tx_success(uint32_t tx_attempts, uint8_t ch_idx, uint16_
         zmk_split_esb_diag_inc(DIAG_OK_WRONG_ID);
     }
     if (outage_start) {
-        uint32_t dur = k_uptime_get_32() - outage_start;
+        uint32_t dur = ms_between(k_uptime_get_32(), outage_start);
         if (dur > 10) {
             zmk_split_esb_diag_inc(DIAG_OUTAGE_GT10MS);
         }
@@ -384,7 +393,16 @@ struct seq_state {
     uint8_t stale_run;
     uint16_t last0;
     uint32_t seen[8];
-    uint32_t inorder, gap_msgs, gap_events, late, dup, stale, resets;
+    uint32_t inorder, gap_msgs, gap_events, late, dup, stale, resets, drop;
+};
+
+/* The last stamped messages of a half: a message whose sequence number and
+ * bytes both match one of these is a copy. */
+#define HIST_LEN 32
+struct seq_hist {
+    uint8_t next;
+    uint16_t seq[HIST_LEN];
+    uint32_t crc[HIST_LEN];
 };
 
 struct src_cnt {
@@ -398,11 +416,13 @@ struct key_state {
     uint32_t press_ms;
     uint32_t press_spin_ms;
     uint32_t press_gap_ev;
+    uint32_t press_resets;
 };
 
 static struct pipe_rx prx[NPIPE];
 static struct pipe_err perr[NPIPE];
 static struct seq_state sst[NSRC];
+static struct seq_hist shist[NSRC];
 static struct src_cnt scnt[NSRC];
 static struct key_state kst[NKEY];
 static volatile uint32_t pending_since[NPIPE];
@@ -416,6 +436,7 @@ static uint32_t spin_max;
 static uint32_t spin_total_ms;
 static uint32_t log_budget = 20;
 static uint32_t dump_budget = 5;
+static uint32_t drop_budget = 10;
 
 enum { SEQ_OK, SEQ_GAP, SEQ_LATE, SEQ_DUP, SEQ_STALE, SEQ_NONE };
 static const char *const seq_names[] = {"", "GAP", "LATE", "DUP", "STALE", "NOSEQ"};
@@ -576,7 +597,7 @@ void zmk_split_esb_diag_item_result(uint8_t pipe, int err, struct ring_buf *rx_b
         return;
     }
     if (spin_start[pipe]) {
-        uint32_t dur = k_uptime_get_32() - spin_start[pipe];
+        uint32_t dur = ms_between(k_uptime_get_32(), spin_start[pipe]);
         spin_start[pipe] = 0;
         record_spin(pipe, dur, err);
     }
@@ -677,11 +698,14 @@ static void seq_advance_unstamped(struct seq_state *s) {
     seen_set(s, s->last0, true);
 }
 
-static void handle_key(uint8_t pipe, uint8_t src, uint16_t seq, int r, uint32_t gap,
+/* Returns true for a press of a key that is already down when nothing from
+ * that half went missing since that key went down (the press adds nothing). */
+static bool handle_key(uint8_t pipe, uint8_t src, uint16_t seq, int r, uint32_t gap,
                        uint8_t pos, uint8_t pressed) {
     uint32_t now = k_uptime_get_32();
     uint32_t since = pending_since[pipe];
-    uint32_t w = since ? now - since : 0;
+    uint32_t w = since ? ms_between(now, since) : 0;
+    bool redundant = false;
     uint8_t rssi = prx[pipe].rssi_last;
     struct seq_state *s = &sst[src % NSRC];
 
@@ -703,6 +727,10 @@ static void handle_key(uint8_t pipe, uint8_t src, uint16_t seq, int r, uint32_t 
                 } else {
                     cls = "NOREL"; /* nothing missing: the half never sent the release */
                 }
+                /* Only when this press and the previous one were both in order and
+                 * no message from this half has gone missing in between. */
+                redundant = r == SEQ_OK && seq != 0 && k->press_seq != 0 && !k->press_was_late &&
+                            s->gap_events == k->press_gap_ev && s->resets == k->press_resets;
                 LOG_WRN("REPRESS t=%u s=%u p=%u cls=%s q=%u pq=%u dt=%u", now, src, pos, cls,
                         seq, k->press_seq, now - k->press_ms);
             } else if (r == SEQ_DUP || r == SEQ_STALE) {
@@ -715,6 +743,7 @@ static void handle_key(uint8_t pipe, uint8_t src, uint16_t seq, int r, uint32_t 
             k->press_ms = now;
             k->press_spin_ms = spin_total_ms;
             k->press_gap_ev = s->gap_events;
+            k->press_resets = s->resets;
             k->press_was_late = (r == SEQ_LATE || r == SEQ_STALE);
         } else {
             if (!k->pressed) {
@@ -732,9 +761,25 @@ static void handle_key(uint8_t pipe, uint8_t src, uint16_t seq, int r, uint32_t 
 
     LOG_INF("K t=%u s=%u q=%u p=%u %c r=-%u w=%u c=%s g=%u", now, src, seq, pos,
             pressed ? 'D' : 'U', rssi, w, seq_names[r], gap);
+    return redundant;
 }
 
-bool zmk_split_esb_diag_on_rx_item(uint8_t pipe, const uint8_t *env) {
+static bool hist_has(const struct seq_hist *h, uint16_t seq, uint32_t crc) {
+    for (int i = 0; i < HIST_LEN; i++) {
+        if (h->seq[i] == seq && h->crc[i] == crc) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void hist_add(struct seq_hist *h, uint16_t seq, uint32_t crc) {
+    h->seq[h->next] = seq;
+    h->crc[h->next] = crc;
+    h->next = (h->next + 1) % HIST_LEN;
+}
+
+int zmk_split_esb_diag_on_rx_item(uint8_t pipe, const uint8_t *env) {
     const size_t avail = sizeof(struct esb_event_envelope);
     uint8_t src = env[ENV_SRC_OFS];
     uint8_t type = env[ENV_TYPE_OFS];
@@ -752,7 +797,7 @@ bool zmk_split_esb_diag_on_rx_item(uint8_t pipe, const uint8_t *env) {
         LOG_INF("PG s=%u g=%u q=%u v=%u,%u,%u,%u,%u", src, type - ESB_DIAG_TYPE_BASE, seq,
                 sys_get_le16(&d[0]), sys_get_le16(&d[2]), sys_get_le16(&d[4]),
                 sys_get_le16(&d[6]), sys_get_le16(&d[8]));
-        return true;
+        return ESB_DIAG_RX_CONSUMED;
     }
 
     c->msgs++;
@@ -760,15 +805,34 @@ bool zmk_split_esb_diag_on_rx_item(uint8_t pipe, const uint8_t *env) {
         /* no room for a stamp: assume it took the next number */
         c->sensor++;
         seq_advance_unstamped(s);
-        return false;
+        return 0;
     }
 
     seq = read_seq(env, avail);
     r = seq_track(src, s, seq, &gap);
 
+    if (seq != 0) {
+        struct seq_hist *h = &shist[src % NSRC];
+        uint32_t crc = crc32_ieee(env, MIN((size_t)sizeof(struct esb_msg_prefix) + env[ENV_SIZE_OFS],
+                                           avail));
+        if (r == SEQ_DUP && hist_has(h, seq, crc)) {
+            /* The same message again (sent twice by the half): handle it once. */
+            s->drop++;
+            if (drop_budget) {
+                drop_budget--;
+                LOG_WRN("DROP t=%u s=%u q=%u ty=%u", k_uptime_get_32(), src, seq, type);
+            }
+            return ESB_DIAG_RX_CONSUMED;
+        }
+        hist_add(h, seq, crc);
+    }
+
+    int res = 0;
     if (type == TYPE_KEY) {
         c->key++;
-        handle_key(pipe, src, seq, r, gap, env[ENV_DATA_OFS], env[ENV_DATA_OFS + 1]);
+        if (handle_key(pipe, src, seq, r, gap, env[ENV_DATA_OFS], env[ENV_DATA_OFS + 1])) {
+            res |= ESB_DIAG_RX_REPRESS_REDUNDANT;
+        }
     } else if (type == TYPE_INPUT) {
         c->input++;
     } else if (type == TYPE_BATT) {
@@ -777,7 +841,7 @@ bool zmk_split_esb_diag_on_rx_item(uint8_t pipe, const uint8_t *env) {
     } else {
         c->other++;
     }
-    return false;
+    return res;
 }
 
 static void summary_work_cb(struct k_work *work);
@@ -806,8 +870,9 @@ static void summary_work_cb(struct k_work *work) {
                 r.badstart, r.rssi_min, avg, r.rssi_max, r.rssi_n);
         LOG_INF("CNT s=%u msg=%u k=%u i=%u se=%u b=%u o=%u pg=%u", src, c->msgs, c->key,
                 c->input, c->sensor, c->batt, c->other, c->pages);
-        LOG_INF("SEQ s=%u ok=%u gap=%u/%u late=%u dup=%u stale=%u rs=%u", src, s->inorder,
-                s->gap_msgs, s->gap_events, s->late, s->dup, s->stale, s->resets);
+        LOG_INF("SEQ s=%u ok=%u gap=%u/%u late=%u dup=%u stale=%u rs=%u drop=%u", src,
+                s->inorder, s->gap_msgs, s->gap_events, s->late, s->dup, s->stale, s->resets,
+                s->drop);
         LOG_INF("ERR s=%u A=%u B=%u AL=%u BL=%u IL=%u O=%u", src, e->crc_a, e->crc_b,
                 e->crc_al, e->crc_bl, e->crc_il, e->crc_other);
         LOG_INF("ERR2 s=%u pre=%u/%u sz=%u nr=%u", src, e->prefix, e->prefix_bytes, e->size,
@@ -822,6 +887,7 @@ static void summary_work_cb(struct k_work *work) {
             (unsigned int)ESB_MSG_EXTRA_SIZE);
     log_budget = 20;
     dump_budget = 5;
+    drop_budget = 10;
     k_work_schedule(&summary_work, K_MSEC(CONFIG_ZMK_SPLIT_ESB_DIAG_SUMMARY_INTERVAL_MS));
 }
 
@@ -843,7 +909,7 @@ void zmk_split_esb_diag_rx_crc_err(const uint8_t *env, size_t env_len, uint32_t 
                                    const uint8_t *postfix) {}
 void zmk_split_esb_diag_item_result(uint8_t pipe, int err, struct ring_buf *rx_buf) {}
 void zmk_split_esb_diag_pipe_done(uint8_t pipe, struct ring_buf *rx_buf) {}
-bool zmk_split_esb_diag_on_rx_item(uint8_t pipe, const uint8_t *env) { return false; }
+int zmk_split_esb_diag_on_rx_item(uint8_t pipe, const uint8_t *env) { return 0; }
 void zmk_split_esb_diag_central_init(struct ring_buf *rx_bufs, size_t count) {}
 
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL) */
