@@ -12,6 +12,7 @@
 #include <zephyr/settings/settings.h>
 #include <zephyr/sys/crc.h>
 #include <zephyr/sys/ring_buffer.h>
+#include <zephyr/sys/util.h>
 
 #include <zephyr/logging/log.h>
 
@@ -42,6 +43,15 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_SPLIT_ESB_LOG_LEVEL);
 #endif
 
 RING_BUF_DECLARE(tx_buf, TX_BUFFER_SIZE * CONFIG_ZMK_SPLIT_ESB_EVENT_BUFFER_ITEMS);
+
+/* Room at the end of the TX ring that input events (the trackball) may not use.
+ * Input comes up to about a thousand times a second and is never sent again.
+ * While the radio keeps sending one message again (a key, up to
+ * CONFIG_ZMK_SPLIT_ESB_RETRY_KEY_POSITION times), nothing leaves the queue, and
+ * input fills the ring in a fraction of a second. Without this room every event
+ * after that is dropped, keys included. */
+#define TX_INPUT_RESERVE_ITEMS MIN(16, CONFIG_ZMK_SPLIT_ESB_EVENT_BUFFER_ITEMS / 4)
+#define TX_INPUT_RESERVE_BYTES (TX_BUFFER_SIZE * TX_INPUT_RESERVE_ITEMS)
 
 #define RX_RING_BUF_SIZE (RX_BUFFER_SIZE * CONFIG_ZMK_SPLIT_ESB_CMD_BUFFER_ITEMS)
 struct ring_buf rx_bufs[CONFIG_ESB_PIPE_COUNT];
@@ -115,6 +125,17 @@ split_peripheral_esb_report_event(const struct zmk_split_transport_peripheral_ev
     data_size += zmk_split_esb_diag_trailer_len(event->type);
 #endif
 
+    if (event->type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_INPUT_EVENT &&
+        ring_buf_space_get(&tx_buf) < TX_INPUT_RESERVE_BYTES + TX_BUFFER_SIZE) {
+        /* Keep the reserve for keys and the rest: drop this input event. It takes
+         * no sequence number, so the central sees no gap for it. */
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+        zmk_split_esb_diag_inc(DIAG_MSGQ_PURGE);
+#endif
+        begin_tx();
+        return -ENOSPC;
+    }
+
     size_t payload_size = data_size
                         + sizeof(peripheral_id)
                         + sizeof(enum zmk_split_transport_peripheral_event_type);
@@ -160,6 +181,9 @@ split_peripheral_esb_report_event(const struct zmk_split_transport_peripheral_ev
                 ring_buf_capacity_get(&tx_buf));
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
         zmk_split_esb_diag_inc(DIAG_NOROOM_RESET);
+        if (event->type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT) {
+            zmk_split_esb_diag_inc(DIAG_MSGQ_FULL_KEY);
+        }
 #endif
     }
 

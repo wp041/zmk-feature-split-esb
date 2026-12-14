@@ -66,8 +66,8 @@ enum esb_diag_ctr {
     /* page 5: drops before the radio */
     DIAG_NOROOM_RESET, /* an event was dropped: the TX ring was full */
     DIAG_MSGQ_FULL,
-    DIAG_MSGQ_FULL_KEY,
-    DIAG_MSGQ_PURGE,
+    DIAG_MSGQ_FULL_KEY, /* a key event was dropped: the msgq or the TX ring was full */
+    DIAG_MSGQ_PURGE,    /* an input event was dropped to keep TX ring room for keys */
     DIAG_PEEK_GET_MISMATCH,
     /* page 6: events issued on this half */
     DIAG_ISSUED_KEY,
