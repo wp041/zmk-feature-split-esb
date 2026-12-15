@@ -23,7 +23,7 @@
 
 /* Event type bytes ESB_DIAG_TYPE_BASE.. carry peripheral stats pages. */
 #define ESB_DIAG_TYPE_BASE 0xD0
-#define ESB_DIAG_PAGES 10
+#define ESB_DIAG_PAGES 11
 #define ESB_DIAG_PAGE_VALUES 5
 /* A stats page uses the same data size as an input event (12 bytes):
  * 5 x u16 values, then the u16 sequence number. */
@@ -93,6 +93,12 @@ enum esb_diag_ctr {
     DIAG_G_OUTAGE_MAX_MS,
     DIAG_G_RING_HWM,
     DIAG_G_UPTIME_S,
+    /* page 10: key state reports, trackball motion added up */
+    DIAG_KS_SENT,   /* key state reports queued */
+    DIAG_KS_ACKED,  /* key state reports the central acknowledged */
+    DIAG_IN_SENT,   /* trackball messages queued */
+    DIAG_IN_MERGED, /* trackball reports added to the motion of a message not queued yet */
+    DIAG_IN_LOST,   /* trackball messages the radio gave up on or never sent */
     DIAG_CTR_COUNT
 };
 
@@ -154,6 +160,14 @@ void zmk_split_esb_diag_pipe_done(uint8_t pipe, struct ring_buf *rx_buf);
 /* A press of a key that is already down, and every message from that half
  * since that key went down has arrived: its release was not lost. */
 #define ESB_DIAG_RX_REPRESS_REDUNDANT BIT(1)
+/* The message came after a later one from the same half (or again): it is
+ * not the newest word from that half. */
+#define ESB_DIAG_RX_OUT_OF_ORDER BIT(2)
 int zmk_split_esb_diag_on_rx_item(uint8_t pipe, const uint8_t *env);
+/* central.c released a key because the key state report of its half has it up. */
+void zmk_split_esb_diag_key_synced_release(uint8_t src, uint8_t pos);
+/* A key state report has a key down that the central has up (its press was
+ * lost; logged once until the key goes up or is pressed). */
+void zmk_split_esb_diag_key_state_miss(uint8_t src, uint8_t pos);
 
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG) */

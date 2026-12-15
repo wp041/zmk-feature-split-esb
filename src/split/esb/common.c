@@ -29,7 +29,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_SPLIT_ESB_LOG_LEVEL);
 static struct k_spinlock tx_ring_lock;
 
 int zmk_split_esb_tx_put(struct zmk_split_esb_state *state, uint8_t *env, size_t env_len,
-                         uint16_t msg_id, uint8_t max_retry) {
+                         uint16_t msg_id, uint8_t max_retry, uint16_t *put_msg_id) {
     uint8_t msg[ESB_TX_MSG_MAX];
     size_t len = env_len + ESB_MSG_POSTFIX_SIZE + sizeof(struct esb_msg_meta);
 
@@ -60,6 +60,9 @@ int zmk_split_esb_tx_put(struct zmk_split_esb_state *state, uint8_t *env, size_t
         struct esb_msg_meta meta = {.msg_id = msg_id, .max_retry = max_retry};
         memcpy(&msg[env_len + ESB_MSG_POSTFIX_SIZE], &meta, sizeof(meta));
         ring_buf_put(state->tx_buf, msg, len);
+        if (put_msg_id) {
+            *put_msg_id = msg_id;
+        }
     }
     k_spin_unlock(&tx_ring_lock, key);
     return ret;

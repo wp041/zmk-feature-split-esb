@@ -14,6 +14,17 @@
 
 #define ZMK_SPLIT_ESB_ENVELOPE_MAGIC_PREFIX "ZmKe"
 
+/* Event type of a key state report (CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC): the
+ * keys of a peripheral that are down, one bit per key position. It is not a
+ * ZMK event type: the central handles it and never passes it on to ZMK. */
+#define ZMK_SPLIT_ESB_KEY_STATE_TYPE 0xC0
+/* The bits cover key positions 0..79. */
+#define ZMK_SPLIT_ESB_KEY_STATE_BYTES 10
+#define ZMK_SPLIT_ESB_KEY_STATE_POSITIONS (ZMK_SPLIT_ESB_KEY_STATE_BYTES * 8)
+/* Event data size on the air: the bits, then 2 bytes the diagnostics stamp
+ * the sequence number into (the same size as an input event). */
+#define ZMK_SPLIT_ESB_KEY_STATE_DATA_SIZE 12
+
 struct esb_msg_prefix {
     uint8_t magic_prefix[sizeof(ZMK_SPLIT_ESB_ENVELOPE_MAGIC_PREFIX) - 1];
     uint8_t payload_size;
@@ -68,9 +79,10 @@ struct zmk_split_esb_state {
 /* Puts one message (the envelope, its postfix and the meta) into the TX ring
  * in one piece. Returns -ENOSPC, without touching the ring, if it is full.
  * With CONFIG_ZMK_SPLIT_ESB_DIAG, msg_id 0 means: take the next sequence
- * number as msg_id and stamp it into the (event) envelope. */
+ * number as msg_id and stamp it into the (event) envelope. If put_msg_id is
+ * not NULL, it gets the msg_id the message was put with. */
 int zmk_split_esb_tx_put(struct zmk_split_esb_state *state, uint8_t *env, size_t env_len,
-                         uint16_t msg_id, uint8_t max_retry);
+                         uint16_t msg_id, uint8_t max_retry, uint16_t *put_msg_id);
 
 /* Moves whole messages from the TX ring to the radio queue. */
 void zmk_split_esb_tx(struct zmk_split_esb_state *state);

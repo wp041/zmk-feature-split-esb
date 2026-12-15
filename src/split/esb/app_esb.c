@@ -118,11 +118,29 @@ static app_esb_mode_t m_mode;
 static bool m_active = false;
 static bool m_enabled = false;
 
+/* PTX: told what happens to each message (zmk_split_esb_set_tx_hook). */
+static app_esb_tx_hook_t m_tx_hook;
+/* PTX: a copy of the message in flight, for the hook. */
+static uint8_t m_tx_data[CONFIG_ESB_MAX_PAYLOAD_LENGTH];
+static uint32_t m_tx_len;
+
+static void tx_hook_call(app_esb_tx_result_t result, uint16_t msg_id, const uint8_t *data,
+                         uint32_t len) {
+    if (m_tx_hook) {
+        m_tx_hook(result, msg_id, data, len);
+    }
+}
+
+void zmk_split_esb_set_tx_hook(app_esb_tx_hook_t hook) { m_tx_hook = hook; }
+
 static void pull_packet_from_tx_msgq(void);
 
 /* Forget the message in flight: the radio was stopped or restarted under it. */
 static void tx_inflight_reset(void) {
     k_spinlock_key_t key = k_spin_lock(&m_tx_lock);
+    if (m_tx_busy) {
+        tx_hook_call(APP_ESB_TX_DROPPED, m_tx_msg_id, m_tx_data, m_tx_len);
+    }
     m_tx_busy = false;
     m_tx_msg_id = 0;
     m_tx_retry_left = 0;
@@ -141,6 +159,9 @@ static void event_handler(struct esb_evt const *event) {
                 m_tx_retry_hwm = m_tx_retry_max - m_tx_retry_left;
             }
 #endif
+            if (m_tx_busy) {
+                tx_hook_call(APP_ESB_TX_DELIVERED, m_tx_msg_id, m_tx_data, m_tx_len);
+            }
             m_tx_busy = false;
             m_tx_msg_id = 0;
             k_spin_unlock(&m_tx_lock, key);
@@ -188,6 +209,9 @@ static void event_handler(struct esb_evt const *event) {
 #endif
                 /* give up on this message: take it out of the ESB TX FIFO */
                 esb_flush_tx();
+                if (m_tx_busy) {
+                    tx_hook_call(APP_ESB_TX_DROPPED, m_tx_msg_id, m_tx_data, m_tx_len);
+                }
                 m_tx_busy = false;
                 m_tx_msg_id = 0;
             }
@@ -265,7 +289,11 @@ static int esb_initialize(app_esb_mode_t mode) {
     config.protocol = ESB_PROTOCOL_ESB_DPL;
     config.retransmit_delay = CONFIG_ZMK_SPLIT_ESB_PROTO_TX_RETRANSMIT_DELAY;
     config.retransmit_count = CONFIG_ZMK_SPLIT_ESB_PROTO_TX_RETRANSMIT_COUNT;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_BITRATE_1MBPS)
+    config.bitrate = ESB_BITRATE_1MBPS;
+#else
     config.bitrate = ESB_BITRATE_2MBPS;
+#endif
     config.use_fast_ramp_up = true;
     config.event_handler = event_handler;
     config.mode = (mode == APP_ESB_MODE_PTX) ? ESB_MODE_PTX : ESB_MODE_PRX;
@@ -345,12 +373,16 @@ static void ptx_start_next_locked(void) {
                 zmk_split_esb_diag_set_inflight(item.payload.data, item.payload.length,
                                                 item.msg_id);
 #endif
+                m_tx_len = MIN(item.payload.length, sizeof(m_tx_data));
+                memcpy(m_tx_data, item.payload.data, m_tx_len);
+                tx_hook_call(APP_ESB_TX_STARTED, item.msg_id, m_tx_data, m_tx_len);
                 return;
             }
             esb_flush_tx();
         }
         /* The radio would not take it: drop it and try the next one. */
         LOG_WRN("esb tx of msg %d failed (%d), dropped", item.msg_id, ret);
+        tx_hook_call(APP_ESB_TX_DROPPED, item.msg_id, item.payload.data, item.payload.length);
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
         zmk_split_esb_diag_inc(ret == -ENOMEM ? DIAG_WRITE_ENOMEM : DIAG_TX_ERR_OTHER);
 #endif
@@ -491,6 +523,11 @@ int zmk_split_esb_send(app_esb_data_t *tx_packet) {
         zmk_split_esb_diag_msgq_full(item.payload.data, item.payload.length);
 #endif
         LOG_WRN("Failed to queue esb tx_payload_q (%d)", ret);
+        if (m_mode == APP_ESB_MODE_PTX) {
+            k_spinlock_key_t key = k_spin_lock(&m_tx_lock);
+            tx_hook_call(APP_ESB_TX_DROPPED, item.msg_id, item.payload.data, item.payload.length);
+            k_spin_unlock(&m_tx_lock, key);
+        }
     }
     pull_packet_from_tx_msgq();
     return ret;

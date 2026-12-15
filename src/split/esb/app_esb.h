@@ -41,6 +41,22 @@ typedef struct {
 
 typedef void (*app_esb_callback_t)(app_esb_event_t *event);
 
+/* PTX: what the radio did with one message. */
+typedef enum {
+    APP_ESB_TX_STARTED,   /* it went on the air (first attempt) */
+    APP_ESB_TX_DELIVERED, /* the central acknowledged it */
+    APP_ESB_TX_DROPPED,   /* given up on after its retries, or never sent */
+} app_esb_tx_result_t;
+
+/* Called from the ESB event ISR, or from a thread with the TX path locked:
+ * keep it short and do not send anything from it. data is the message as it
+ * goes on the air (one message per payload). */
+typedef void (*app_esb_tx_hook_t)(app_esb_tx_result_t result, uint16_t msg_id,
+                                  const uint8_t *data, uint32_t len);
+
+/* PTX: sets the hook told about every message (NULL: none). */
+void zmk_split_esb_set_tx_hook(app_esb_tx_hook_t hook);
+
 struct esb_simple_addr {
     uint8_t base_0[4];
     uint8_t base_1[4];

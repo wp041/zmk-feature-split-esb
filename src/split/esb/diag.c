@@ -27,6 +27,7 @@ LOG_MODULE_REGISTER(esb_diag, LOG_LEVEL_INF);
 #define TYPE_SENSOR ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_SENSOR_EVENT
 #define TYPE_INPUT ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_INPUT_EVENT
 #define TYPE_BATT ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT
+#define TYPE_KSTATE ZMK_SPLIT_ESB_KEY_STATE_TYPE
 
 /* Raw envelope layout: "ZmKe" | payload_size | source | type | data... */
 #define ENV_SIZE_OFS 4
@@ -52,6 +53,12 @@ BUILD_ASSERT(offsetof(struct esb_event_envelope, payload.event) == ENV_TYPE_OFS,
              "event type must be at envelope offset 6");
 BUILD_ASSERT(sizeof(struct esb_event_envelope) >= ENV_DATA_OFS + ESB_DIAG_PAGE_DATA_SIZE,
              "envelope must hold a stats page");
+BUILD_ASSERT(sizeof(((zpe_t *)0)->data) >= ZMK_SPLIT_ESB_KEY_STATE_DATA_SIZE,
+             "event data too small for a key state report");
+BUILD_ASSERT(ZMK_SPLIT_ESB_KEY_STATE_BYTES + 2 <= ZMK_SPLIT_ESB_KEY_STATE_DATA_SIZE,
+             "no room for the sequence number in a key state report");
+BUILD_ASSERT(TYPE_KSTATE < ESB_DIAG_TYPE_BASE || TYPE_KSTATE >= ESB_DIAG_TYPE_BASE + ESB_DIAG_PAGES,
+             "the key state type must not be a stats page type");
 
 static atomic_t ctrs[DIAG_CTR_COUNT];
 
@@ -103,6 +110,8 @@ static int seq_offset(const uint8_t *env, size_t avail) {
         ofs = ENV_DATA_OFS + 6; /* padding between code and value */
     } else if (zmk_split_esb_diag_is_page_type(type) && psize == 2 + ESB_DIAG_PAGE_DATA_SIZE) {
         ofs = ENV_DATA_OFS + 2 * ESB_DIAG_PAGE_VALUES;
+    } else if (type == TYPE_KSTATE && psize == 2 + ZMK_SPLIT_ESB_KEY_STATE_DATA_SIZE) {
+        ofs = ENV_DATA_OFS + ZMK_SPLIT_ESB_KEY_STATE_BYTES; /* after the key bits */
     } else {
         return -1;
     }
@@ -124,7 +133,8 @@ static bool legit_retry(uint8_t r) {
     return r == 0 || r == CONFIG_ZMK_SPLIT_ESB_RETRY_INPUT_EVENT ||
            r == CONFIG_ZMK_SPLIT_ESB_RETRY_KEY_POSITION ||
            r == CONFIG_ZMK_SPLIT_ESB_RETRY_SENSOR_EVENT ||
-           r == CONFIG_ZMK_SPLIT_ESB_RETRY_BATTERY_EVENT;
+           r == CONFIG_ZMK_SPLIT_ESB_RETRY_BATTERY_EVENT ||
+           r == CONFIG_ZMK_SPLIT_ESB_RETRY_KEY_STATE;
 }
 
 /* True if the packet holds the start of a key position envelope anywhere. */
@@ -407,6 +417,7 @@ struct seq_hist {
 
 struct src_cnt {
     uint32_t msgs, key, input, sensor, batt, other, pages;
+    uint32_t ks, ks_rel, ks_miss; /* key state reports, keys they released, presses they show lost */
 };
 
 struct key_state {
@@ -828,6 +839,9 @@ int zmk_split_esb_diag_on_rx_item(uint8_t pipe, const uint8_t *env) {
     }
 
     int res = 0;
+    if (r == SEQ_LATE || r == SEQ_DUP) {
+        res |= ESB_DIAG_RX_OUT_OF_ORDER;
+    }
     if (type == TYPE_KEY) {
         c->key++;
         if (handle_key(pipe, src, seq, r, gap, env[ENV_DATA_OFS], env[ENV_DATA_OFS + 1])) {
@@ -838,10 +852,37 @@ int zmk_split_esb_diag_on_rx_item(uint8_t pipe, const uint8_t *env) {
     } else if (type == TYPE_BATT) {
         c->batt++;
         LOG_INF("BATT s=%u q=%u lvl=%u %s", src, seq, env[ENV_DATA_OFS], seq_names[r]);
+    } else if (type == TYPE_KSTATE) {
+        c->ks++;
+        if (r != SEQ_OK && r != SEQ_GAP) {
+            LOG_WRN("KSSEQ t=%u s=%u q=%u %s", k_uptime_get_32(), src, seq, seq_names[r]);
+        }
     } else {
         c->other++;
     }
     return res;
+}
+
+void zmk_split_esb_diag_key_synced_release(uint8_t src, uint8_t pos) {
+    uint32_t now = k_uptime_get_32();
+    uint32_t held = 0;
+    uint16_t pq = 0;
+
+    scnt[src % NSRC].ks_rel++;
+    if (pos < NKEY) {
+        struct key_state *k = &kst[pos];
+        if (k->pressed) {
+            held = now - k->press_ms;
+            pq = k->press_seq;
+        }
+        k->pressed = 0;
+    }
+    LOG_WRN("KSREL t=%u s=%u p=%u held=%u pq=%u", now, src, pos, held, pq);
+}
+
+void zmk_split_esb_diag_key_state_miss(uint8_t src, uint8_t pos) {
+    scnt[src % NSRC].ks_miss++;
+    LOG_WRN("KSMISS t=%u s=%u p=%u", k_uptime_get_32(), src, pos);
 }
 
 static void summary_work_cb(struct k_work *work);
@@ -868,8 +909,9 @@ static void summary_work_cb(struct k_work *work) {
 
         LOG_INF("SUM t=%u s=%u pk=%u bad=%u rssi=-%u/-%u/-%u n=%u", now, src, r.pkts,
                 r.badstart, r.rssi_min, avg, r.rssi_max, r.rssi_n);
-        LOG_INF("CNT s=%u msg=%u k=%u i=%u se=%u b=%u o=%u pg=%u", src, c->msgs, c->key,
-                c->input, c->sensor, c->batt, c->other, c->pages);
+        LOG_INF("CNT s=%u msg=%u k=%u i=%u se=%u b=%u o=%u pg=%u ks=%u ksrel=%u ksmiss=%u", src,
+                c->msgs, c->key, c->input, c->sensor, c->batt, c->other, c->pages, c->ks,
+                c->ks_rel, c->ks_miss);
         LOG_INF("SEQ s=%u ok=%u gap=%u/%u late=%u dup=%u stale=%u rs=%u drop=%u", src,
                 s->inorder, s->gap_msgs, s->gap_events, s->late, s->dup, s->stale, s->resets,
                 s->drop);
@@ -882,9 +924,10 @@ static void summary_work_cb(struct k_work *work) {
             spin_hist[1], spin_hist[2], spin_hist[3], spin_max, spin_total_ms,
             (uint32_t)atomic_get(&ctrs[DIAG_HOP_OK]),
             (uint32_t)atomic_get(&ctrs[DIAG_HOP_EBUSY]));
-    LOG_INF("LAY env=%u ev=%u data=%u extra=%u", (unsigned int)sizeof(struct esb_event_envelope),
+    LOG_INF("LAY env=%u ev=%u data=%u extra=%u br=%u ks=%u", (unsigned int)sizeof(struct esb_event_envelope),
             (unsigned int)sizeof(zpe_t), (unsigned int)sizeof(((zpe_t *)0)->data),
-            (unsigned int)ESB_MSG_EXTRA_SIZE);
+            (unsigned int)ESB_MSG_EXTRA_SIZE, IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_BITRATE_1MBPS) ? 1 : 2,
+            IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC) ? 1 : 0);
     log_budget = 20;
     dump_budget = 5;
     drop_budget = 10;

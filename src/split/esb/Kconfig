@@ -137,6 +137,12 @@ config ZMK_SPLIT_ESB_RETRY_CMD
     int "Retry count for central commands"
     default 1
 
+config ZMK_SPLIT_ESB_RETRY_KEY_STATE
+    int "Retry count for key state reports"
+    default 5
+    help
+        A lost report costs nothing: the next one follows a moment later.
+
 config ZMK_SPLIT_ESB_MSGQ_FULL_TIMEOUT_MS
     int "Timeout (ms) to clear retry table when msgq stays full"
     default 3000
@@ -146,6 +152,60 @@ config ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX
     default 36
     help
         Central shield config, equals to number of keys in keymaps
+
+config ZMK_SPLIT_ESB_KEY_STATE_SYNC
+    bool "Peripherals report which keys are down, the central releases keys whose release was lost"
+    default n
+    help
+        A peripheral sends a key state report (one bit per key position,
+        positions 0..79) a moment after each key event and every
+        ZMK_SPLIT_ESB_KEY_STATE_INTERVAL_MS while a key is down or the
+        central has not acknowledged its latest state yet.
+        Messages from a peripheral arrive in the order they were queued, so
+        when a report says a key is up and the central still has it down
+        from that peripheral, the release was lost: the central releases
+        the key. A key the report has down and the central has up (its
+        press was lost) is only logged, never pressed late.
+        Enable it on the central and on every peripheral together. Key
+        positions up to ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX (and below 80)
+        are covered.
+
+config ZMK_SPLIT_ESB_KEY_STATE_INTERVAL_MS
+    int "Peripheral: time between key state reports"
+    default 200
+    depends on ZMK_SPLIT_ESB_KEY_STATE_SYNC
+
+config ZMK_SPLIT_ESB_INPUT_COALESCE
+    bool "Peripheral: add up trackball motion while the radio is busy"
+    default n
+    help
+        Instead of queueing every trackball report as its own message, at
+        most one trackball message waits for the radio; the motion of the
+        reports that come in meanwhile is added up and goes out as one
+        message when that one goes on the air. On a good link nothing
+        changes; on a bad one fewer messages go out and no motion is dropped
+        to keep room for keys. Motion added up before a key event is sent
+        before that key event.
+        Works on the X/Y packing of &zip_xyz: one EV_REL event with the code
+        ZMK_SPLIT_ESB_INPUT_COALESCE_XY_CODE whose value holds X (int16) in
+        the high and Y (int16) in the low 16 bits. Other input events are
+        sent as before.
+
+config ZMK_SPLIT_ESB_INPUT_COALESCE_XY_CODE
+    int "Input code that carries packed X (high 16 bits) and Y (low 16 bits)"
+    default 2
+    depends on ZMK_SPLIT_ESB_INPUT_COALESCE
+    help
+        2 is INPUT_REL_Z, the z-code of &zip_xyz.
+
+config ZMK_SPLIT_ESB_BITRATE_1MBPS
+    bool "Send at 1 Mbps instead of 2 Mbps"
+    default n
+    help
+        1 Mbps needs a few dB less signal than 2 Mbps, so it holds up
+        better when the signal is weak, but every packet takes about twice
+        as long on the air. The central and every peripheral must use the
+        same setting, or they cannot hear each other.
 
 config ZMK_SPLIT_ESB_USE_TIMESLOT
     bool "Use MPSL timeslot to schedule radio"

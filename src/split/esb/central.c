@@ -105,7 +105,8 @@ static int split_central_esb_send_command(uint8_t source,
     // LOG_INF("cmd_msg_id: %d", cmd_msg_id);
 
     uint8_t max_retry = CONFIG_ZMK_SPLIT_ESB_RETRY_CMD;
-    int ret = zmk_split_esb_tx_put(&state, (uint8_t *)&env, cmd_env_len, cmd_msg_id, max_retry);
+    int ret = zmk_split_esb_tx_put(&state, (uint8_t *)&env, cmd_env_len, cmd_msg_id, max_retry,
+                                   NULL);
     if (ret == -ENOSPC) {
         /* drop only this command; the ones already waiting stay */
         LOG_WRN("No room to send command to the peripheral %d (have %d but only space for %d/%d)",
@@ -196,12 +197,26 @@ SYS_INIT(zmk_split_esb_central_init, APPLICATION, CONFIG_KERNEL_INIT_PRIORITY_DE
 
 extern const struct zmk_split_transport_central *active_transport;
 
+/* The keys ZMK has down from the peripherals, as far as this transport told it. */
+static uint8_t key_pos_states[(CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX + 8) / 8];
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+/* The peripheral whose press holds each key down. */
+static uint8_t key_pos_src[CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX];
+/* The peripheral whose key state report showed this key down while ZMK has
+ * it up (logged once), 0 if none. */
+static uint8_t key_miss_src[CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX];
+#endif
+
+static bool key_down(uint8_t position) {
+    return (key_pos_states[position / 8] >> (position % 8)) & 1;
+}
+
 /* Handles a key position event before it reaches ZMK. Returns false if the
  * event must not reach ZMK. diag_rx is what the diagnostics found (0 without
  * them). */
 static bool auto_heal_key_event(uint8_t source, const struct zmk_split_transport_peripheral_event *ev,
                                 int diag_rx) {
-    static uint8_t key_pos_states[(CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX + 8) / 8];
     uint8_t pressed = ev->data.key_position_event.pressed;
     uint8_t position = ev->data.key_position_event.position;
 
@@ -212,6 +227,10 @@ static bool auto_heal_key_event(uint8_t source, const struct zmk_split_transport
         key_pos_states[position / 8] &= ~(1 << (position % 8));
         return true;
     }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+    key_pos_src[position] = source;
+    key_miss_src[position] = 0;
+#endif
     if ((key_pos_states[position / 8] >> (position % 8)) & 1) {
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
         if (diag_rx & ESB_DIAG_RX_REPRESS_REDUNDANT) {
@@ -236,6 +255,59 @@ static bool auto_heal_key_event(uint8_t source, const struct zmk_split_transport
     key_pos_states[position / 8] |= 1 << (position % 8);
     return true;
 }
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+/* A key state report from source: the keys that half has down. A half sends
+ * its messages in the order it queued them, and a later message only goes
+ * out once the radio is done with the ones before it. So when the report has
+ * a key up that ZMK still holds down from that half, the release was sent
+ * before the report and never arrived: release the key now. A key the report
+ * has down that ZMK has up lost its press: that is only logged, a late press
+ * could type keys out of order. */
+static void key_state_sync(uint8_t source, const struct zmk_split_transport_peripheral_event *ev,
+                           int diag_rx) {
+    const uint8_t *bits = (const uint8_t *)&ev->data;
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+    if (diag_rx & ESB_DIAG_RX_OUT_OF_ORDER) {
+        /* a newer message from that half has already been handled */
+        return;
+    }
+#endif
+    for (int pos = 0; pos < MIN(CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX,
+                                ZMK_SPLIT_ESB_KEY_STATE_POSITIONS);
+         pos++) {
+        bool half_down = (bits[pos / 8] >> (pos % 8)) & 1;
+
+        if (half_down) {
+            if (!key_down(pos) && key_miss_src[pos] != source) {
+                key_miss_src[pos] = source;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+                zmk_split_esb_diag_key_state_miss(source, pos);
+#endif
+            }
+            continue;
+        }
+        if (key_miss_src[pos] == source) {
+            key_miss_src[pos] = 0;
+        }
+        if (!key_down(pos) || key_pos_src[pos] != source) {
+            continue;
+        }
+        key_pos_states[pos / 8] &= ~(1 << (pos % 8));
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+        zmk_split_esb_diag_key_synced_release(source, pos);
+#else
+        LOG_WRN("key %d released: its release was lost", pos);
+#endif
+        struct zmk_split_transport_peripheral_event rel = {
+            .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
+            .data = {.key_position_event = {.position = pos, .pressed = 0}},
+        };
+        zmk_split_transport_central_peripheral_event_handler(&esb_central, source, rel);
+    }
+}
+#endif
 
 static void process_rx_work_cb(struct k_work *work) {
     for (int pipe = 0; pipe < CONFIG_ESB_PIPE_COUNT; pipe++) {
@@ -264,6 +336,15 @@ static void process_rx_work_cb(struct k_work *work) {
             }
             switch (item_err) {
             case 0:
+                if ((uint8_t)env.payload.event.type == ZMK_SPLIT_ESB_KEY_STATE_TYPE) {
+                    /* not a ZMK event: never pass it on */
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+                    if (&esb_central == active_transport) {
+                        key_state_sync(env.payload.source, &env.payload.event, diag_rx);
+                    }
+#endif
+                    break;
+                }
                 if (&esb_central == active_transport &&
                     env.payload.event.type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT &&
                     !auto_heal_key_event(env.payload.source, &env.payload.event, diag_rx)) {
