@@ -26,7 +26,9 @@
  * - B's messages arrive on time and ORDER_GUARD_MS have passed since x, or
  * - ORDER_MAX_WAIT_MS (keys, sensors) or ORDER_MAX_WAIT_INPUT_MS (pointer
  *   input) have passed since x. B is then not waited for again for a while,
- *   unless a message from it arrives on time.
+ *   unless a message from it arrives on time: by any event after a key or
+ *   sensor event gave up on it, by pointer input only after pointer input
+ *   gave up on it.
  */
 
 #include <string.h>
@@ -78,6 +80,8 @@ LOG_MODULE_REGISTER(esb_order, LOG_LEVEL_INF);
 BUILD_ASSERT(QLEN >= 4 && QLEN <= 255, "ORDER_QUEUE_ITEMS must be 4..255");
 
 enum { KIND_KEY, KIND_INPUT, KIND_OTHER };
+/* given_up_until[] slots */
+enum { GU_KEY, GU_INPUT, GU_COUNT };
 
 struct ord_item {
     uint32_t t;       /* when it happened, central clock */
@@ -102,8 +106,8 @@ struct ord_src {
     uint32_t last_rx;        /* when its newest message arrived */
     int32_t last_d;          /* delay of its newest message, -1: not stamped */
     uint32_t promise_until;  /* it sends at least every HB_MS until then */
-    uint32_t late_until;     /* its link counts as bad until then */
-    uint32_t given_up_until; /* not waited for until then */
+    uint32_t late_until;               /* its link counts as bad until then */
+    uint32_t given_up_until[GU_COUNT]; /* not waited for until then: by keys, by input */
     bool out_valid;
     uint32_t out_t; /* time of the newest event passed on from it */
     /* since the last summary */
@@ -210,8 +214,15 @@ uint32_t zmk_split_esb_order_on_rx(uint8_t source, const uint8_t *env, size_t av
         s->late_until = now + LATE_HOLD_MS;
         s->c_late++;
     } else {
+        if (!after(s->late_until, now)) {
+            /* keep it near now: after 24 days the clock comparison would see
+             * a time left this long ago as ahead */
+            s->late_until = now;
+        }
         /* on time again: wait for it again */
-        s->given_up_until = now;
+        for (int k = 0; k < GU_COUNT; k++) {
+            s->given_up_until[k] = now;
+        }
     }
     if ((uint32_t)d > s->c_dmax) {
         s->c_dmax = (uint32_t)d;
@@ -227,13 +238,14 @@ uint32_t zmk_split_esb_order_on_rx(uint8_t source, const uint8_t *env, size_t av
 static bool may_go(const struct ord_item *x, int a, uint32_t now, uint32_t *wake,
                    uint8_t *gave_up) {
     uint32_t longest = x->kind == KIND_KEY ? WAIT_KEY_MS : x->kind == KIND_INPUT ? WAIT_INPUT_MS : 0;
+    int gu = x->kind == KIND_INPUT ? GU_INPUT : GU_KEY;
     bool ok = true;
 
     *gave_up = 0;
     for (int b = 0; b < NSRC; b++) {
         const struct ord_src *o = &srcs[b];
 
-        if (b == a || !o->stamped || before(now, o->given_up_until)) {
+        if (b == a || !o->stamped || before(now, o->given_up_until[gu])) {
             continue;
         }
         if (!before(x->t + HB_MS + HB_SLACK_MS, o->promise_until)) {
@@ -345,7 +357,11 @@ static void run(uint32_t now) {
             if (!(gave_up & BIT(b))) {
                 continue;
             }
-            srcs[b].given_up_until = now + GIVE_UP_MS;
+            /* after a key gave up, input does not wait either; not the other way */
+            srcs[b].given_up_until[GU_INPUT] = now + GIVE_UP_MS;
+            if (x->kind == KIND_KEY) {
+                srcs[b].given_up_until[GU_KEY] = now + GIVE_UP_MS;
+            }
             st.gave_up++;
             if (log_budget) {
                 log_budget--;
@@ -456,9 +472,10 @@ void zmk_split_esb_order_log_summary(void) {
         if (!s->c_msgs && !s->stamped) {
             continue;
         }
-        LOG_INF("ORDS s=%d st=%u ofs=%d n=%u late=%u dmax=%u rs=%u pr=%d gu=%d", i,
+        LOG_INF("ORDS s=%d st=%u ofs=%d n=%u late=%u dmax=%u rs=%u pr=%d gu=%d/%d", i,
                 (unsigned int)s->stamped, s->ofs, s->c_msgs, s->c_late, s->c_dmax, s->c_resets,
-                (int32_t)(s->promise_until - now), (int32_t)(s->given_up_until - now));
+                (int32_t)(s->promise_until - now), (int32_t)(s->given_up_until[GU_KEY] - now),
+                (int32_t)(s->given_up_until[GU_INPUT] - now));
         /* how late the messages came: 0-2, 3-10, 11-50, 51-200, over 200 ms */
         LOG_INF("ORDH s=%d h=%u/%u/%u/%u/%u", i, s->c_hist[0], s->c_hist[1], s->c_hist[2],
                 s->c_hist[3], s->c_hist[4]);
