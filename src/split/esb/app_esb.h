@@ -76,4 +76,7 @@ int zmk_split_esb_send(app_esb_data_t *tx_packet);
 /* Free slots in the queue zmk_split_esb_send() puts messages into. */
 uint32_t zmk_split_esb_tx_room(void);
 
+/* Nothing queued for the radio and nothing in the air. */
+bool zmk_split_esb_radio_quiet(void);
+
 #endif

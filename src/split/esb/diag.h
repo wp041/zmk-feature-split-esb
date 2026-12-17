@@ -23,7 +23,7 @@
 
 /* Event type bytes ESB_DIAG_TYPE_BASE.. carry peripheral stats pages. */
 #define ESB_DIAG_TYPE_BASE 0xD0
-#define ESB_DIAG_PAGES 11
+#define ESB_DIAG_PAGES 12
 #define ESB_DIAG_PAGE_VALUES 5
 /* A stats page uses the same data size as an input event (12 bytes):
  * 5 x u16 values, then the u16 sequence number. */
@@ -99,6 +99,12 @@ enum esb_diag_ctr {
     DIAG_IN_SENT,   /* trackball messages queued */
     DIAG_IN_MERGED, /* trackball reports added to the motion of a message not queued yet */
     DIAG_IN_LOST,   /* trackball messages the radio gave up on or never sent */
+    /* page 11: heartbeats (CONFIG_ZMK_SPLIT_ESB_ORDER) */
+    DIAG_HB_SENT,    /* heartbeats queued */
+    DIAG_HB_URGENT,  /* of those, sent at once because a message was delivered late */
+    DIAG_HB_BUSY,    /* heartbeat due but a message was on its way, so none was sent */
+    DIAG_HB_QFAIL,   /* a heartbeat could not be queued */
+    DIAG_ORD_STARTS, /* times this half went from idle to in use */
     DIAG_CTR_COUNT
 };
 

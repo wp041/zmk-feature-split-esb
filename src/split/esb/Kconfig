@@ -194,7 +194,7 @@ config ZMK_SPLIT_ESB_INPUT_COALESCE
 config ZMK_SPLIT_ESB_INPUT_COALESCE_XY_CODE
     int "Input code that carries packed X (high 16 bits) and Y (low 16 bits)"
     default 2
-    depends on ZMK_SPLIT_ESB_INPUT_COALESCE
+    depends on ZMK_SPLIT_ESB_INPUT_COALESCE || ZMK_SPLIT_ESB_ORDER
     help
         2 is INPUT_REL_Z, the z-code of &zip_xyz.
 
@@ -206,6 +206,68 @@ config ZMK_SPLIT_ESB_BITRATE_1MBPS
         better when the signal is weak, but every packet takes about twice
         as long on the air. The central and every peripheral must use the
         same setting, or they cannot hear each other.
+
+config ZMK_SPLIT_ESB_ORDER
+    bool "Pass the events of all peripherals on in the order they happened"
+    default n
+    help
+        Each peripheral stamps every message with its own clock when it
+        queues it. The central learns the offset between each peripheral's
+        clock and its own from the fastest messages, so it knows when each
+        event happened, and it holds an event back while another
+        peripheral may still have an earlier one on its way. A peripheral
+        whose radio has to send a message again and again then no longer
+        has its keys typed after keys that were pressed later on the other
+        half.
+        While a peripheral is in use (any key, sensor or input event in the
+        last ZMK_SPLIT_ESB_ORDER_ACTIVE_MS, or a key down), it sends a small
+        heartbeat whenever ZMK_SPLIT_ESB_ORDER_HEARTBEAT_MS pass with
+        nothing sent, so the central knows how far its messages have got.
+        An event waits for another peripheral that is in use only:
+        - up to ZMK_SPLIT_ESB_ORDER_GUARD_MS while that peripheral's
+          messages arrive on time,
+        - up to ZMK_SPLIT_ESB_ORDER_MAX_WAIT_MS (keys, sensors) or
+          ZMK_SPLIT_ESB_ORDER_MAX_WAIT_INPUT_MS (pointer input) while they
+          are late.
+        Enable it on the central and on every peripheral, and flash the
+        central first: its messages are 5 bytes longer.
+
+config ZMK_SPLIT_ESB_ORDER_HEARTBEAT_MS
+    int "Peripheral: while in use, send a heartbeat after this long with nothing sent"
+    default 20
+    range 5 200
+    depends on ZMK_SPLIT_ESB_ORDER
+
+config ZMK_SPLIT_ESB_ORDER_ACTIVE_MS
+    int "Peripheral: send heartbeats for this long after the last key, sensor or input event"
+    default 1500
+    range 100 4000
+    depends on ZMK_SPLIT_ESB_ORDER
+
+config ZMK_SPLIT_ESB_RETRY_HEARTBEAT
+    int "Retry count for heartbeats"
+    default 0
+    depends on ZMK_SPLIT_ESB_ORDER
+
+config ZMK_SPLIT_ESB_ORDER_GUARD_MS
+    int "Central: longest an event waits for a peripheral whose messages arrive on time"
+    default 6
+    depends on ZMK_SPLIT_ESB_ORDER
+
+config ZMK_SPLIT_ESB_ORDER_MAX_WAIT_MS
+    int "Central: longest a key or sensor event waits for a late peripheral"
+    default 250
+    depends on ZMK_SPLIT_ESB_ORDER
+
+config ZMK_SPLIT_ESB_ORDER_MAX_WAIT_INPUT_MS
+    int "Central: longest pointer input waits for a late peripheral"
+    default 50
+    depends on ZMK_SPLIT_ESB_ORDER
+
+config ZMK_SPLIT_ESB_ORDER_QUEUE_ITEMS
+    int "Central: events held back per peripheral"
+    default 40
+    depends on ZMK_SPLIT_ESB_ORDER
 
 config ZMK_SPLIT_ESB_USE_TIMESLOT
     bool "Use MPSL timeslot to schedule radio"

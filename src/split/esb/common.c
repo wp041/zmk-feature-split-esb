@@ -8,12 +8,71 @@
 #include "app_esb.h"
 #include "diag.h"
 
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/crc.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/logging/log.h>
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_SPLIT_ESB_LOG_LEVEL);
+
+typedef struct zmk_split_transport_peripheral_event zpe_common_t;
+
+ssize_t zmk_split_esb_event_data_size(uint8_t type) {
+    switch (type) {
+    case ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_INPUT_EVENT:
+        return sizeof(((zpe_common_t *)0)->data.input_event);
+    case ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT:
+        return sizeof(((zpe_common_t *)0)->data.key_position_event);
+    case ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_SENSOR_EVENT:
+        return sizeof(((zpe_common_t *)0)->data.sensor_event);
+    case ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT:
+        return sizeof(((zpe_common_t *)0)->data.battery_event);
+    case ZMK_SPLIT_ESB_KEY_STATE_TYPE:
+        return ZMK_SPLIT_ESB_KEY_STATE_DATA_SIZE;
+    case ZMK_SPLIT_ESB_HEARTBEAT_TYPE:
+        return 0;
+    default:
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+        if (zmk_split_esb_diag_is_page_type(type)) {
+            return ESB_DIAG_PAGE_DATA_SIZE;
+        }
+#endif
+        return -ENOTSUP;
+    }
+}
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+/* Raw envelope layout: "ZmKe" | payload_size | source | type | data... */
+#define ENV_PSIZE_OFS 4
+#define ENV_TYPE_OFS_C 6
+
+bool zmk_split_esb_read_time_trailer(const uint8_t *env, size_t avail, uint32_t *time,
+                                     uint8_t *promise) {
+    if (avail <= ENV_TYPE_OFS_C) {
+        return false;
+    }
+    uint8_t psize = env[ENV_PSIZE_OFS];
+    uint8_t type = env[ENV_TYPE_OFS_C];
+    ssize_t data = zmk_split_esb_event_data_size(type);
+    if (data < 0) {
+        return false;
+    }
+    /* source and type, the data, the diag sequence trailer, the time trailer */
+    size_t base = 2 + (size_t)data;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+    base += zmk_split_esb_diag_trailer_len(type);
+#endif
+    if (psize != base + ZMK_SPLIT_ESB_TIME_TRAILER_LEN ||
+        sizeof(struct esb_msg_prefix) + psize > avail) {
+        return false;
+    }
+    const uint8_t *tr = &env[sizeof(struct esb_msg_prefix) + base];
+    *time = sys_get_le32(tr);
+    *promise = tr[4];
+    return true;
+}
+#endif
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_MSG_POSTFIX_CRC)
 #define ESB_MSG_POSTFIX_SIZE sizeof(struct esb_msg_postfix)
@@ -52,6 +111,17 @@ int zmk_split_esb_tx_put(struct zmk_split_esb_state *state, uint8_t *env, size_t
     if (ring_buf_space_get(state->tx_buf) < len) {
         ret = -ENOSPC;
     } else {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+        if (state->stamp_promise &&
+            env_len >= sizeof(struct esb_msg_prefix) + 2 + ZMK_SPLIT_ESB_TIME_TRAILER_LEN) {
+            /* Stamped here, under the lock and only when it goes in, so the
+             * times enter the ring in order and every stamp is sent. */
+            uint32_t now = k_uptime_get_32();
+            uint8_t *tr = &env[env_len - ZMK_SPLIT_ESB_TIME_TRAILER_LEN];
+            sys_put_le32(now, tr);
+            tr[4] = state->stamp_promise(now);
+        }
+#endif
         memcpy(msg, env, env_len);
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_MSG_POSTFIX_CRC)
         struct esb_msg_postfix postfix = {.crc = crc32_ieee(env, env_len)};

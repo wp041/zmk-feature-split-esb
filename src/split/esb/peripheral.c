@@ -10,6 +10,8 @@
 #include <zephyr/init.h>
 
 #include <zephyr/settings/settings.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/crc.h>
 #include <zephyr/sys/ring_buffer.h>
 #include <zephyr/sys/util.h>
@@ -61,12 +63,18 @@ uint8_t rx_bufs_data[CONFIG_ESB_PIPE_COUNT][RX_RING_BUF_SIZE];
 static const uint8_t peripheral_id = CONFIG_ZMK_SPLIT_ESB_PERIPHERAL_ID;
 
 static void process_rx_cb(uint8_t pipe);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+static uint8_t ord_stamp_promise(uint32_t now);
+#endif
 
 static struct zmk_split_esb_state state = {
     .tx_pipe = CONFIG_ZMK_SPLIT_ESB_PERIPHERAL_ID % CONFIG_ESB_PIPE_COUNT,
     .process_rx_callback = process_rx_cb,
     .tx_buf = &tx_buf,
     .rx_bufs = rx_bufs,
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+    .stamp_promise = ord_stamp_promise,
+#endif
 };
 
 static void begin_tx(void) {
@@ -78,27 +86,17 @@ void zmk_split_esb_on_ptx_esb_callback(app_esb_event_t *event) {
 }
 
 static ssize_t get_payload_data_size(const struct zmk_split_transport_peripheral_event *evt) {
-    switch (evt->type) {
-    case ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_INPUT_EVENT:
-        return sizeof(evt->data.input_event);
-    case ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT:
-        return sizeof(evt->data.key_position_event);
-    case ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_SENSOR_EVENT:
-        return sizeof(evt->data.sensor_event);
-    case ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT:
-        return sizeof(evt->data.battery_event);
-    default:
-        if ((uint8_t)evt->type == ZMK_SPLIT_ESB_KEY_STATE_TYPE) {
-            return ZMK_SPLIT_ESB_KEY_STATE_DATA_SIZE;
-        }
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
-        if (zmk_split_esb_diag_is_page_type(evt->type)) {
-            return ESB_DIAG_PAGE_DATA_SIZE;
-        }
-#endif
-        return -ENOTSUP;
-    }
+    return zmk_split_esb_event_data_size((uint8_t)evt->type);
 }
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+/* The largest event, its diag sequence trailer and the time trailer must fit the envelope. */
+BUILD_ASSERT(sizeof(struct esb_event_envelope) >=
+                 sizeof(struct esb_msg_prefix) + 2 +
+                     sizeof(((struct zmk_split_transport_peripheral_event *)0)->data) +
+                     ZMK_SPLIT_ESB_TIME_TRAILER_LEN,
+             "no room for the time trailer");
+#endif
 
 static uint8_t get_retry_count(const struct zmk_split_transport_peripheral_event *evt) {
     switch (evt->type) {
@@ -114,6 +112,11 @@ static uint8_t get_retry_count(const struct zmk_split_transport_peripheral_event
         if ((uint8_t)evt->type == ZMK_SPLIT_ESB_KEY_STATE_TYPE) {
             return CONFIG_ZMK_SPLIT_ESB_RETRY_KEY_STATE;
         }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+        if ((uint8_t)evt->type == ZMK_SPLIT_ESB_HEARTBEAT_TYPE) {
+            return CONFIG_ZMK_SPLIT_ESB_RETRY_HEARTBEAT;
+        }
+#endif
         return 0;
     }
 }
@@ -136,6 +139,10 @@ static int queue_event(const struct zmk_split_transport_peripheral_event *event,
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
     /* key and battery events get a 2 byte sequence number trailer */
     data_size += zmk_split_esb_diag_trailer_len(event->type);
+#endif
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+    /* zmk_split_esb_tx_put() fills it in */
+    data_size += ZMK_SPLIT_ESB_TIME_TRAILER_LEN;
 #endif
 
     size_t payload_size = data_size
@@ -408,7 +415,140 @@ static void ks_work_cb(struct k_work *work) {
 }
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC) */
 
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_INPUT_COALESCE) || IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+/* Heartbeats (see CONFIG_ZMK_SPLIT_ESB_ORDER). While this half is in use, it
+ * sends something at least every ORDER_HEARTBEAT_MS: a heartbeat when nothing
+ * else went out. Every message says in its time trailer how much longer this
+ * promise holds, so the central knows how long to wait for this half. */
+#define HB_MS CONFIG_ZMK_SPLIT_ESB_ORDER_HEARTBEAT_MS
+#define ENV_PSIZE_OFFSET offsetof(struct esb_event_envelope, prefix.payload_size)
+
+/* k_uptime_get_32() until which heartbeats are promised */
+static atomic_t ord_active_until;
+/* when the newest message was stamped */
+static atomic_t ord_last_put;
+/* the keys this half has down: it stays in use while one is */
+static ATOMIC_DEFINE(ord_down, 256);
+/* set by the TX hook: the heartbeat work was run early, for the stats */
+static atomic_t ord_hb_kicked;
+
+static void hb_work_cb(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(hb_work, hb_work_cb);
+
+/* For zmk_split_esb_tx_put(): a message is stamped at now. */
+static uint8_t ord_stamp_promise(uint32_t now) {
+    atomic_set(&ord_last_put, (atomic_val_t)now);
+    int32_t rem = (int32_t)((uint32_t)atomic_get(&ord_active_until) - now);
+    if (rem <= 0) {
+        return 0;
+    }
+    /* rounded down: the central must never expect more than is promised */
+    return (uint8_t)MIN((uint32_t)rem / ZMK_SPLIT_ESB_ORDER_ACTIVE_UNIT_MS, UINT8_MAX);
+}
+
+/* A key, sensor or input event: in use for ORDER_ACTIVE_MS from now. Called
+ * before the event is queued, so its own trailer carries the promise. */
+static void ord_note_input(void) {
+    uint32_t now = k_uptime_get_32();
+    uint32_t was = (uint32_t)atomic_set(&ord_active_until,
+                                        (atomic_val_t)(now + CONFIG_ZMK_SPLIT_ESB_ORDER_ACTIVE_MS));
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+    if ((int32_t)(was - now) <= 0) {
+        zmk_split_esb_diag_inc(DIAG_ORD_STARTS);
+    }
+#else
+    ARG_UNUSED(was);
+#endif
+    /* no effect if it is already scheduled */
+    k_work_schedule(&hb_work, K_MSEC(HB_MS));
+}
+
+static bool ord_any_key_down(void) {
+    for (size_t i = 0; i < ARRAY_SIZE(ord_down); i++) {
+        if (atomic_get(&ord_down[i]) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void hb_work_cb(struct k_work *work) {
+    uint32_t now = k_uptime_get_32();
+    bool kicked = atomic_clear(&ord_hb_kicked) != 0;
+
+    if (ord_any_key_down()) {
+        atomic_set(&ord_active_until, (atomic_val_t)(now + CONFIG_ZMK_SPLIT_ESB_ORDER_ACTIVE_MS));
+    }
+    if ((int32_t)((uint32_t)atomic_get(&ord_active_until) - now) <= 0) {
+        /* not in use: the next input event starts the heartbeats again */
+        return;
+    }
+
+    int32_t since = (int32_t)(now - (uint32_t)atomic_get(&ord_last_put));
+    uint32_t next = HB_MS;
+
+    if (since < 0) {
+        since = 0; /* stamped by another thread just now */
+    }
+    if (since < HB_MS) {
+        /* A message was stamped a moment ago: it is delivered, or on its way
+         * and tells the central more than a heartbeat. Look again when a
+         * heartbeat is due. */
+        next = HB_MS - since;
+    } else if (zmk_split_esb_radio_quiet() && ring_buf_is_empty(&tx_buf)) {
+        struct zmk_split_transport_peripheral_event ev;
+
+        memset(&ev, 0, sizeof(ev));
+        ev.type = (enum zmk_split_transport_peripheral_event_type)ZMK_SPLIT_ESB_HEARTBEAT_TYPE;
+        int ret = queue_event(&ev, NULL);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+        if (ret == 0) {
+            zmk_split_esb_diag_inc(DIAG_HB_SENT);
+            if (kicked) {
+                zmk_split_esb_diag_inc(DIAG_HB_URGENT);
+            }
+        } else {
+            zmk_split_esb_diag_inc(DIAG_HB_QFAIL);
+        }
+#else
+        ARG_UNUSED(ret);
+        ARG_UNUSED(kicked);
+#endif
+        begin_tx();
+    } else {
+        /* An older message is still on its way (the radio sends it again and
+         * again). The TX hook runs this work again as soon as it is through. */
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
+        zmk_split_esb_diag_inc(DIAG_HB_BUSY);
+#endif
+    }
+    k_work_schedule(&hb_work, K_MSEC(next));
+}
+
+/* From tx_hook: a message is through (delivered or given up on), long after it
+ * was stamped. The central has been waiting for this half: if nothing newer
+ * is queued, tell it now how far this half has got, not at the next round. */
+static void ord_on_tx_done(const uint8_t *data, uint32_t len) {
+    if (len <= ENV_PSIZE_OFFSET) {
+        return;
+    }
+    uint8_t psize = data[ENV_PSIZE_OFFSET];
+    size_t end = sizeof(struct esb_msg_prefix) + psize;
+    if (psize < 2 + ZMK_SPLIT_ESB_TIME_TRAILER_LEN || end > len) {
+        return;
+    }
+    uint32_t stamped = sys_get_le32(&data[end - ZMK_SPLIT_ESB_TIME_TRAILER_LEN]);
+    uint32_t now = k_uptime_get_32();
+    if ((int32_t)(now - stamped) > HB_MS &&
+        (int32_t)((uint32_t)atomic_get(&ord_active_until) - now) > 0) {
+        atomic_set(&ord_hb_kicked, 1);
+        k_work_reschedule(&hb_work, K_NO_WAIT);
+    }
+}
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER) */
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_INPUT_COALESCE) || IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC) || \
+    IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
 #define ENV_TYPE_OFFSET offsetof(struct esb_event_envelope, payload.event)
 
 /* Told by app_esb.c what the radio does with each message: from the ESB
@@ -481,6 +621,14 @@ static void tx_hook(app_esb_tx_result_t result, uint16_t msg_id, const uint8_t *
         }
     }
 #endif
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+    if (result != APP_ESB_TX_STARTED) {
+        ord_on_tx_done(data, len);
+    }
+#endif
+    ARG_UNUSED(type);
+    ARG_UNUSED(left_queue);
 }
 #endif
 
@@ -500,6 +648,13 @@ static int report_key_event(const struct zmk_split_transport_peripheral_event *e
     }
     ks_gen++;
     ks_unacked = 0;
+#endif
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+    if (event->data.key_position_event.pressed) {
+        atomic_set_bit(ord_down, event->data.key_position_event.position);
+    } else {
+        atomic_clear_bit(ord_down, event->data.key_position_event.position);
+    }
 #endif
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_INPUT_COALESCE)
     k_spinlock_key_t in_key = k_spin_lock(&in_lock);
@@ -522,6 +677,13 @@ split_peripheral_esb_report_event(const struct zmk_split_transport_peripheral_ev
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
     zmk_split_esb_diag_count_issued(event->type);
+#endif
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+    if (event->type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT ||
+        event->type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_SENSOR_EVENT ||
+        event->type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_INPUT_EVENT) {
+        ord_note_input();
+    }
 #endif
 
     if (event->type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT) {
@@ -621,7 +783,8 @@ static int zmk_split_esb_peripheral_init(void) {
     for (int i = 0; i < CONFIG_ESB_PIPE_COUNT; i++) {
         ring_buf_init(&rx_bufs[i], RX_RING_BUF_SIZE, rx_bufs_data[i]);
     }
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_INPUT_COALESCE) || IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_INPUT_COALESCE) || IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC) || \
+    IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
     zmk_split_esb_set_tx_hook(tx_hook);
 #endif
     int ret = zmk_split_esb_init(APP_ESB_MODE_PTX, zmk_split_esb_on_ptx_esb_callback);

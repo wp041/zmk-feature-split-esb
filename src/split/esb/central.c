@@ -30,6 +30,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_SPLIT_ESB_LOG_LEVEL);
 #include "app_esb.h"
 #include "common.h"
 #include "diag.h"
+#include "order.h"
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_MSG_POSTFIX_CRC)
 #define TX_BUFFER_SIZE (sizeof(struct esb_command_envelope) + sizeof(struct esb_msg_postfix))
@@ -46,6 +47,10 @@ struct ring_buf rx_bufs[CONFIG_ESB_PIPE_COUNT];
 uint8_t rx_bufs_data[CONFIG_ESB_PIPE_COUNT][RX_RING_BUF_SIZE];
 
 static void process_rx_cb(uint8_t pipe);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+static void deliver_event(uint8_t source, const struct zmk_split_transport_peripheral_event *ev,
+                          int diag_rx);
+#endif
 
 static struct zmk_split_esb_state state = {
     .tx_pipe = 0,
@@ -184,6 +189,9 @@ static int zmk_split_esb_central_init(void) {
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
     zmk_split_esb_diag_central_init(rx_bufs, CONFIG_ESB_PIPE_COUNT);
 #endif
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+    zmk_split_esb_order_init(deliver_event);
+#endif
     int ret = zmk_split_esb_init(APP_ESB_MODE_PRX, zmk_split_esb_on_prx_esb_callback);
     if (ret) {
         LOG_ERR("zmk_split_esb_init failed (err %d)", ret);
@@ -309,6 +317,26 @@ static void key_state_sync(uint8_t source, const struct zmk_split_transport_peri
 }
 #endif
 
+/* Passes one event from a peripheral on to ZMK (key state reports are handled
+ * here and never reach ZMK). diag_rx is what the diagnostics found. */
+static void deliver_event(uint8_t source, const struct zmk_split_transport_peripheral_event *ev,
+                          int diag_rx) {
+    if ((uint8_t)ev->type == ZMK_SPLIT_ESB_KEY_STATE_TYPE) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
+        if (&esb_central == active_transport) {
+            key_state_sync(source, ev, diag_rx);
+        }
+#endif
+        return;
+    }
+    if (&esb_central == active_transport &&
+        ev->type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT &&
+        !auto_heal_key_event(source, ev, diag_rx)) {
+        return;
+    }
+    zmk_split_transport_central_peripheral_event_handler(&esb_central, source, *ev);
+}
+
 static void process_rx_work_cb(struct k_work *work) {
     for (int pipe = 0; pipe < CONFIG_ESB_PIPE_COUNT; pipe++) {
         struct ring_buf *rx_buf = &state.rx_bufs[pipe];
@@ -320,6 +348,14 @@ static void process_rx_work_cb(struct k_work *work) {
 #endif
             int item_err = zmk_split_esb_get_item(rx_buf, (uint8_t *)&env, 
                                                   sizeof(struct esb_event_envelope));
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+            uint32_t ord_t = 0;
+            if (item_err == 0) {
+                /* first, so the diagnostics can log how late it came */
+                ord_t = zmk_split_esb_order_on_rx(env.payload.source, (uint8_t *)&env,
+                                                  sizeof(env));
+            }
+#endif
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
             zmk_split_esb_diag_item_result(pipe, item_err, rx_buf);
             if (item_err == 0) {
@@ -336,23 +372,19 @@ static void process_rx_work_cb(struct k_work *work) {
             }
             switch (item_err) {
             case 0:
-                if ((uint8_t)env.payload.event.type == ZMK_SPLIT_ESB_KEY_STATE_TYPE) {
-                    /* not a ZMK event: never pass it on */
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_KEY_STATE_SYNC)
-                    if (&esb_central == active_transport) {
-                        key_state_sync(env.payload.source, &env.payload.event, diag_rx);
-                    }
+                if ((uint8_t)env.payload.event.type == ZMK_SPLIT_ESB_HEARTBEAT_TYPE) {
+                    /* not a ZMK event: only its time trailer matters (taken above) */
+                    break;
+                }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+                if (&esb_central == active_transport) {
+                    /* passed on in the order the events happened, see order.c */
+                    zmk_split_esb_order_push(env.payload.source, ord_t, &env.payload.event,
+                                             diag_rx);
+                    break;
+                }
 #endif
-                    break;
-                }
-                if (&esb_central == active_transport &&
-                    env.payload.event.type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT &&
-                    !auto_heal_key_event(env.payload.source, &env.payload.event, diag_rx)) {
-                    break;
-                }
-
-                zmk_split_transport_central_peripheral_event_handler(
-                    &esb_central, env.payload.source, env.payload.event);
+                deliver_event(env.payload.source, &env.payload.event, diag_rx);
                 break;
             case -EINVAL:
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_RF_CH_HOP)
@@ -368,6 +400,9 @@ static void process_rx_work_cb(struct k_work *work) {
         zmk_split_esb_diag_pipe_done(pipe, rx_buf);
 #endif
     }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
+    zmk_split_esb_order_run();
+#endif
 }
 
 K_WORK_DEFINE(process_rx_work, process_rx_work_cb);

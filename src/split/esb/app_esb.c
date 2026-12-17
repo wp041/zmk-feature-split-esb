@@ -533,6 +533,11 @@ int zmk_split_esb_send(app_esb_data_t *tx_packet) {
     return ret;
 }
 
+bool zmk_split_esb_radio_quiet(void) {
+    return m_active && k_msgq_num_used_get(&m_msgq_tx_payloads) == 0 && !m_tx_busy &&
+           esb_is_idle();
+}
+
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
 /* Most times one message was sent again after TX_FAILED (gauge). */
 uint16_t zmk_split_esb_diag_retry_used(void) {
@@ -540,10 +545,7 @@ uint16_t zmk_split_esb_diag_retry_used(void) {
 }
 
 /* Nothing queued for the radio and nothing in the air. */
-bool zmk_split_esb_diag_radio_quiet(void) {
-    return m_active && k_msgq_num_used_get(&m_msgq_tx_payloads) == 0 && !m_tx_busy &&
-           esb_is_idle();
-}
+bool zmk_split_esb_diag_radio_quiet(void) { return zmk_split_esb_radio_quiet(); }
 #endif
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_USE_TIMESLOT)
