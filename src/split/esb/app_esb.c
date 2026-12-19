@@ -10,6 +10,7 @@
 #include <zephyr/drivers/clock_control.h>
 #include <zephyr/drivers/clock_control/nrf_clock_control.h>
 #include <esb.h>
+#include <hal/nrf_radio.h>
 
 #include <zmk/events/activity_state_changed.h>
 
@@ -118,6 +119,150 @@ static app_esb_mode_t m_mode;
 static bool m_active = false;
 static bool m_enabled = false;
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+/* PRX: k_uptime_get_32() of the last packet received on each pipe. */
+static uint32_t m_last_rx_ms[CONFIG_ESB_PIPE_COUNT];
+
+uint32_t zmk_split_esb_last_rx_ms(uint8_t pipe) {
+    return pipe < ARRAY_SIZE(m_last_rx_ms) ? m_last_rx_ms[pipe] : 0;
+}
+#endif
+
+#if defined(ZMK_SPLIT_ESB_RX_CH_SWITCH)
+/*
+ * PRX: listen on two channels in turn, one per peripheral
+ * (CONFIG_ZMK_SPLIT_ESB_CENTRAL_RF_CH_2). On one shared channel, the two
+ * peripherals' messages run into each other whenever both send, and one
+ * that sends right next to the other drowns out the ACKs the other one
+ * waits for. On channels of their own neither can happen.
+ *
+ * A k_timer moves the radio to the other channel at the end of each window.
+ * The RADIO IRQ runs at priority 0, which irq_lock() does not hold off, so it
+ * is disabled while the radio is looked at and moved. The move waits while a
+ * packet or its ACK is on the air: the peripheral would only have to send
+ * that message again.
+ */
+BUILD_ASSERT(CONFIG_ZMK_SPLIT_ESB_RF_CH >= 0,
+             "ZMK_SPLIT_ESB_CENTRAL_RF_CH_2 needs ZMK_SPLIT_ESB_RF_CH set to a channel");
+BUILD_ASSERT(CONFIG_ZMK_SPLIT_ESB_RF_CH != CONFIG_ZMK_SPLIT_ESB_CENTRAL_RF_CH_2,
+             "ZMK_SPLIT_ESB_CENTRAL_RF_CH_2 must differ from ZMK_SPLIT_ESB_RF_CH");
+
+static const uint8_t rx_chs[2] = {CONFIG_ZMK_SPLIT_ESB_RF_CH, CONFIG_ZMK_SPLIT_ESB_CENTRAL_RF_CH_2};
+/* Index in rx_chs of the channel the radio listens on. */
+static volatile uint8_t rx_ch_idx;
+/* Looks taken so far at the end of this window. */
+static uint8_t rx_ch_waits;
+static struct zmk_split_esb_rx_ch_stats rx_ch_stats;
+
+/* While the radio is busy, look again this many ticks later (a tick is
+ * 1/32768 s) ... */
+#define RX_CH_WAIT_TICKS 1
+/* ... up to this many times (about 0.7 ms, more than the longest packet with
+ * its ACK), then move anyway. */
+#define RX_CH_WAIT_MAX 24
+
+static struct k_timer rx_ch_timer;
+static bool rx_ch_timer_ready;
+
+/* With the RADIO IRQ disabled: a packet or its ACK is on the air, or a packet
+ * that has just ended still waits for the ESB driver. */
+static bool rx_ch_radio_busy(void) {
+    switch (nrf_radio_state_get(NRF_RADIO)) {
+    case NRF_RADIO_STATE_RXDISABLE: /* a packet ended, the ACK comes next */
+    case NRF_RADIO_STATE_TXRU:
+    case NRF_RADIO_STATE_TXIDLE:
+    case NRF_RADIO_STATE_TX:
+    case NRF_RADIO_STATE_TXDISABLE:
+        return true;
+    default:
+        break;
+    }
+    if (nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_DISABLED)) {
+        return true;
+    }
+    /* Receiving: its address has come, its end not yet. Both marks are
+     * cleared once a packet has been handled (rx_ch_packet_handled()). */
+    return nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_ADDRESS) &&
+           !nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_END);
+}
+
+/* From the ESB event handler, right after a packet came in: it has ended and
+ * its ACK is on its way. A newer packet cannot have started yet (the ACK and
+ * the ramp-up back to RX take about 0.2 ms), so clear the marks
+ * rx_ch_radio_busy() reads, for the next packet. Neither is read by the ESB
+ * driver while it receives. */
+static void rx_ch_packet_handled(void) {
+    nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_ADDRESS);
+    nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_END);
+}
+
+static void rx_ch_count(uint8_t pipe) {
+    rx_ch_stats.rx[rx_ch_idx & 1][MIN(pipe, ZMK_SPLIT_ESB_RX_CH_PIPES - 1)]++;
+}
+
+static void rx_ch_timer_cb(struct k_timer *timer) {
+    if (!m_active || m_mode != APP_ESB_MODE_PRX) {
+        return; /* zmk_split_esb_set_enable() starts it again */
+    }
+    irq_disable(RADIO_IRQn);
+    if (rx_ch_radio_busy()) {
+        if (rx_ch_waits < RX_CH_WAIT_MAX) {
+            rx_ch_waits++;
+            rx_ch_stats.waits++;
+            irq_enable(RADIO_IRQn);
+            k_timer_start(timer, K_TICKS(RX_CH_WAIT_TICKS), K_NO_WAIT);
+            return;
+        }
+        rx_ch_stats.forced++;
+    }
+    rx_ch_waits = 0;
+
+    uint8_t next = rx_ch_idx ^ 1;
+    int err = esb_stop_rx();
+    if (err == -EINVAL && esb_is_idle()) {
+        err = 0; /* not receiving (a start failed before): start on the next channel */
+    }
+    if (err == 0) {
+        err = esb_set_rf_channel(rx_chs[next]);
+    }
+    if (err == 0) {
+        rx_ch_idx = next;
+        /* left over from the last packet (esb_start_rx() clears ADDRESS) */
+        nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_END);
+        err = esb_start_rx(); /* enables the RADIO IRQ again */
+    }
+    if (err == 0) {
+        rx_ch_stats.switches++;
+    } else {
+        rx_ch_stats.errors++;
+        if (esb_is_idle()) {
+            esb_start_rx(); /* keep listening, on whichever channel is set */
+        }
+        irq_enable(RADIO_IRQn);
+    }
+    k_timer_start(timer, K_USEC(CONFIG_ZMK_SPLIT_ESB_CENTRAL_RF_CH_WINDOW_US), K_NO_WAIT);
+}
+
+static void rx_ch_start(void) {
+    if (m_mode != APP_ESB_MODE_PRX) {
+        return;
+    }
+    if (!rx_ch_timer_ready) {
+        k_timer_init(&rx_ch_timer, rx_ch_timer_cb, NULL);
+        rx_ch_timer_ready = true;
+    }
+    rx_ch_idx = 0; /* esb_initialize() set CONFIG_ZMK_SPLIT_ESB_RF_CH */
+    rx_ch_waits = 0;
+    k_timer_start(&rx_ch_timer, K_USEC(CONFIG_ZMK_SPLIT_ESB_CENTRAL_RF_CH_WINDOW_US), K_NO_WAIT);
+}
+
+void zmk_split_esb_rx_ch_stats_get(struct zmk_split_esb_rx_ch_stats *out) {
+    unsigned int key = irq_lock(); /* holds off the timer and the ESB event ISR */
+    *out = rx_ch_stats;
+    irq_unlock(key);
+}
+#endif /* defined(ZMK_SPLIT_ESB_RX_CH_SWITCH) */
+
 /* PTX: told what happens to each message (zmk_split_esb_set_tx_hook). */
 static app_esb_tx_hook_t m_tx_hook;
 /* PTX: a copy of the message in flight, for the hook. */
@@ -225,10 +370,25 @@ static void event_handler(struct esb_evt const *event) {
         }
         case ESB_EVENT_RX_RECEIVED:
             // LOG_DBG("RX SUCCESS");
+#if defined(ZMK_SPLIT_ESB_RX_CH_SWITCH)
+            if (m_mode == APP_ESB_MODE_PRX) {
+                rx_ch_packet_handled();
+            }
+#endif
             struct esb_payload rx_payload;
             while (esb_read_rx_payload(&rx_payload) == 0) {
-                // LOG_DBG("Chunk %d, pipe: %d, len: %d", 
+                // LOG_DBG("Chunk %d, pipe: %d, len: %d",
                 //     rx_payload.pid, rx_payload.pipe, rx_payload.length);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+                if (rx_payload.pipe < ARRAY_SIZE(m_last_rx_ms)) {
+                    m_last_rx_ms[rx_payload.pipe] = k_uptime_get_32();
+                }
+#endif
+#if defined(ZMK_SPLIT_ESB_RX_CH_SWITCH)
+                if (m_mode == APP_ESB_MODE_PRX) {
+                    rx_ch_count(rx_payload.pipe);
+                }
+#endif
                 uint8_t buf[CONFIG_ESB_MAX_PAYLOAD_LENGTH];
                 memcpy(buf, rx_payload.data, rx_payload.length);
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
@@ -470,6 +630,9 @@ int zmk_split_esb_set_enable(bool enabled) {
         tx_inflight_reset();
         m_active = true;
         pull_packet_from_tx_msgq();
+#if defined(ZMK_SPLIT_ESB_RX_CH_SWITCH)
+        rx_ch_start();
+#endif
 #endif
         return 0;
     } else {
@@ -477,6 +640,11 @@ int zmk_split_esb_set_enable(bool enabled) {
         zmk_split_esb_timeslot_close_session();
 #else
         m_active = false;
+#if defined(ZMK_SPLIT_ESB_RX_CH_SWITCH)
+        if (rx_ch_timer_ready) {
+            k_timer_stop(&rx_ch_timer);
+        }
+#endif
         esb_disable();
         tx_inflight_reset();
 #endif

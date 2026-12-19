@@ -47,6 +47,12 @@ struct ring_buf rx_bufs[CONFIG_ESB_PIPE_COUNT];
 uint8_t rx_bufs_data[CONFIG_ESB_PIPE_COUNT][RX_RING_BUF_SIZE];
 
 static void process_rx_cb(uint8_t pipe);
+#if defined(CONFIG_ZMK_SPLIT_ESB_CENTRAL_SILENT_RELEASE_MS) &&                                     \
+    (CONFIG_ZMK_SPLIT_ESB_CENTRAL_SILENT_RELEASE_MS > 0)
+/* How often the keys held down from the peripherals are looked at. */
+#define SILENT_CHECK_MS 100
+static struct k_work_delayable silent_release_work; /* defined below */
+#endif
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER)
 static void deliver_event(uint8_t source, const struct zmk_split_transport_peripheral_event *ev,
                           int diag_rx);
@@ -198,6 +204,10 @@ static int zmk_split_esb_central_init(void) {
         return ret;
     }
     k_work_submit(&notify_status_work);
+#if defined(CONFIG_ZMK_SPLIT_ESB_CENTRAL_SILENT_RELEASE_MS) &&                                     \
+    (CONFIG_ZMK_SPLIT_ESB_CENTRAL_SILENT_RELEASE_MS > 0)
+    k_work_schedule(&silent_release_work, K_MSEC(SILENT_CHECK_MS));
+#endif
     return 0;
 }
 
@@ -314,6 +324,46 @@ static void key_state_sync(uint8_t source, const struct zmk_split_transport_peri
         };
         zmk_split_transport_central_peripheral_event_handler(&esb_central, source, rel);
     }
+}
+#endif
+
+#if defined(CONFIG_ZMK_SPLIT_ESB_CENTRAL_SILENT_RELEASE_MS) &&                                     \
+    (CONFIG_ZMK_SPLIT_ESB_CENTRAL_SILENT_RELEASE_MS > 0)
+static void silent_release_work_cb(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(silent_release_work, silent_release_work_cb);
+
+/* Releases the keys ZMK has down from a peripheral that nothing has come from
+ * for CONFIG_ZMK_SPLIT_ESB_CENTRAL_SILENT_RELEASE_MS: it was switched off, ran
+ * flat or lost its link, and the releases of those keys would never come. The
+ * time is when the radio last received a packet from it, so a busy work
+ * queue does not make a peripheral look silent. Runs on the system work
+ * queue, like the handling of received messages. */
+static void silent_release_work_cb(struct k_work *work) {
+    uint32_t now = k_uptime_get_32();
+
+    if (&esb_central == active_transport) {
+        for (int pos = 0; pos < CONFIG_ZMK_SPLIT_ESB_AUTO_HEAL_KEY_POS_MAX; pos++) {
+            if (!key_down(pos)) {
+                continue;
+            }
+            uint8_t source = key_pos_src[pos];
+            /* signed: a packet that came in after `now` was read is not silence */
+            int32_t silent =
+                (int32_t)(now - zmk_split_esb_last_rx_ms(source % CONFIG_ESB_PIPE_COUNT));
+
+            if (silent < CONFIG_ZMK_SPLIT_ESB_CENTRAL_SILENT_RELEASE_MS) {
+                continue;
+            }
+            key_pos_states[pos / 8] &= ~(1 << (pos % 8));
+            LOG_WRN("SILENT_REL t=%u s=%u p=%u silent=%d", now, source, pos, silent);
+            struct zmk_split_transport_peripheral_event rel = {
+                .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
+                .data = {.key_position_event = {.position = pos, .pressed = 0}},
+            };
+            zmk_split_transport_central_peripheral_event_handler(&esb_central, source, rel);
+        }
+    }
+    k_work_schedule(&silent_release_work, K_MSEC(SILENT_CHECK_MS));
 }
 #endif
 

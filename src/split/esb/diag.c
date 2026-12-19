@@ -18,6 +18,7 @@
 
 #include <zmk/split/transport/types.h>
 
+#include "app_esb.h"
 #include "common.h"
 #include "diag.h"
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_ORDER) && IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
@@ -952,6 +953,19 @@ static void summary_work_cb(struct k_work *work) {
             spin_hist[1], spin_hist[2], spin_hist[3], spin_max, spin_total_ms,
             (uint32_t)atomic_get(&ctrs[DIAG_HOP_OK]),
             (uint32_t)atomic_get(&ctrs[DIAG_HOP_EBUSY]));
+#if defined(ZMK_SPLIT_ESB_RX_CH_SWITCH)
+    {
+        /* taking turns on two channels: moves, looks again later, moves while
+         * still busy, driver errors, packets per channel (a, b) and pipe 0,1,2 */
+        struct zmk_split_esb_rx_ch_stats st;
+
+        zmk_split_esb_rx_ch_stats_get(&st);
+        LOG_INF("CHSW ch=%u/%u sw=%u wait=%u force=%u err=%u a=%u,%u,%u b=%u,%u,%u",
+                CONFIG_ZMK_SPLIT_ESB_RF_CH, CONFIG_ZMK_SPLIT_ESB_CENTRAL_RF_CH_2, st.switches,
+                st.waits, st.forced, st.errors, st.rx[0][0], st.rx[0][1], st.rx[0][2],
+                st.rx[1][0], st.rx[1][1], st.rx[1][2]);
+    }
+#endif
     LOG_INF("LAY env=%u ev=%u data=%u extra=%u br=%u ks=%u ord=%u",
             (unsigned int)sizeof(struct esb_event_envelope), (unsigned int)sizeof(zpe_t),
             (unsigned int)sizeof(((zpe_t *)0)->data), (unsigned int)ESB_MSG_EXTRA_SIZE,

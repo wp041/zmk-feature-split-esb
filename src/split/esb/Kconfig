@@ -71,9 +71,59 @@ config ZMK_SPLIT_ESB_RF_CH
     range -1 80
     help
       Used when ZMK_SPLIT_ESB_RF_CH_HOP is disabled. Set the same value on
-      the central and on every peripheral. With hopping enabled the link
+      the central and on every peripheral (with ZMK_SPLIT_ESB_CENTRAL_RF_CH_2,
+      one peripheral uses that channel instead). With hopping enabled the link
       starts on ZMK_SPLIT_ESB_RF_CH_HOP_CH_MIN, and the central never leaves
       it (it cannot change channel while it is receiving).
+
+config ZMK_SPLIT_ESB_CENTRAL_RF_CH_2
+    int "Central: a second RF channel, listened to in turn with ZMK_SPLIT_ESB_RF_CH (-1: off)"
+    default -1
+    range -1 80
+    depends on ZMK_SPLIT_ROLE_CENTRAL && !ZMK_SPLIT_ESB_RF_CH_HOP && !ZMK_SPLIT_ESB_USE_TIMESLOT
+    help
+      Gives each peripheral a channel of its own, so their messages can no
+      longer run into each other: one peripheral keeps ZMK_SPLIT_ESB_RF_CH,
+      the other sets its ZMK_SPLIT_ESB_RF_CH to this value. On one shared
+      channel, two peripherals that send at the same moment both fail, and
+      a peripheral right next to another one that is sending cannot hear
+      the ACK the central sends back to it.
+      The central can listen on one channel at a time, so it takes turns:
+      ZMK_SPLIT_ESB_CENTRAL_RF_CH_WINDOW_US on ZMK_SPLIT_ESB_RF_CH, then as
+      long on this one. It does not leave a channel while a packet or its
+      ACK is on the air (it waits up to about 0.7 ms for them). A message
+      sent while the central listens on the other channel gets no ACK, and
+      the radio sends it again ZMK_SPLIT_ESB_PROTO_TX_RETRANSMIT_DELAY
+      later, so a message can take up to about one window longer.
+      Pick two channels tens of MHz apart.
+
+config ZMK_SPLIT_ESB_CENTRAL_RF_CH_WINDOW_US
+    int "Central: how long it listens on one channel before the other one"
+    default 2000
+    range 500 20000
+    depends on ZMK_SPLIT_ROLE_CENTRAL
+    help
+      Used with ZMK_SPLIT_ESB_CENTRAL_RF_CH_2. Each peripheral should get
+      at least one try into every window: keep this above its
+      ZMK_SPLIT_ESB_PROTO_TX_RETRANSMIT_DELAY plus the time one packet is
+      on the air, and its retransmits (ZMK_SPLIT_ESB_PROTO_TX_RETRANSMIT_COUNT
+      times that) well above two windows.
+
+config ZMK_SPLIT_ESB_CENTRAL_SILENT_RELEASE_MS
+    int "Central: release a peripheral's keys after this long with nothing from it (0: off)"
+    default 0
+    range 0 60000
+    depends on ZMK_SPLIT_ROLE_CENTRAL && ZMK_SPLIT_ESB_KEY_STATE_SYNC
+    help
+      A peripheral that is switched off, runs flat or loses its link while
+      a key is down would leave that key down for good: its release never
+      comes. With this set, the central releases the keys it has down from
+      a peripheral once no message of any kind has come from it for this
+      long. A peripheral in use sends something at least every few tens of
+      ms (heartbeats with ZMK_SPLIT_ESB_ORDER; key state reports every
+      ZMK_SPLIT_ESB_KEY_STATE_INTERVAL_MS while a key is down), so keep
+      this far above that. A key released this way that is still held when
+      the peripheral is heard again stays up until it is pressed again.
 
 config ZMK_SPLIT_ESB_RF_CH_HOP_CH_MIN
     int "Minimum of RF channel offset for 2Mbps ESB (2400 MHz + value)"

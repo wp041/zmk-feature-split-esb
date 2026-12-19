@@ -79,4 +79,27 @@ uint32_t zmk_split_esb_tx_room(void);
 /* Nothing queued for the radio and nothing in the air. */
 bool zmk_split_esb_radio_quiet(void);
 
+/* PRX: k_uptime_get_32() when the radio last received a packet on this pipe
+ * (0: never). Updated as packets come in, before their messages are handled. */
+uint32_t zmk_split_esb_last_rx_ms(uint8_t pipe);
+
+#if defined(CONFIG_ZMK_SPLIT_ESB_CENTRAL_RF_CH_2) && (CONFIG_ZMK_SPLIT_ESB_CENTRAL_RF_CH_2 >= 0)
+#define ZMK_SPLIT_ESB_RX_CH_SWITCH 1
+/* Pipes counted per channel in struct zmk_split_esb_rx_ch_stats. */
+#define ZMK_SPLIT_ESB_RX_CH_PIPES 3
+
+/* PRX: how taking turns on the two channels went (counts since start). */
+struct zmk_split_esb_rx_ch_stats {
+    uint32_t switches; /* moves to the other channel */
+    uint32_t waits;    /* looks again later: a packet or its ACK was on the air */
+    uint32_t forced;   /* moves made although the radio still looked busy */
+    uint32_t errors;   /* the ESB driver would not stop or start receiving */
+    /* packets received per channel (0: ZMK_SPLIT_ESB_RF_CH, 1: the second one)
+     * and pipe (pipes above ZMK_SPLIT_ESB_RX_CH_PIPES - 1 counted in the last) */
+    uint32_t rx[2][ZMK_SPLIT_ESB_RX_CH_PIPES];
+};
+
+void zmk_split_esb_rx_ch_stats_get(struct zmk_split_esb_rx_ch_stats *out);
+#endif
+
 #endif
