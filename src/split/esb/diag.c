@@ -914,6 +914,153 @@ void zmk_split_esb_diag_key_state_miss(uint8_t src, uint8_t pos) {
     LOG_WRN("KSMISS t=%u s=%u p=%u", k_uptime_get_32(), src, pos);
 }
 
+#if defined(ZMK_SPLIT_ESB_NOISE)
+/* The scan is logged with every this many summaries. */
+#define NOISE_SCAN_SUMMARIES 6
+/* Scanned channels per SCAN line. */
+#define NOISE_SCAN_PER_LINE 9
+
+static struct zmk_split_esb_noise noise_snap;
+static uint8_t noise_turn;
+
+static int noise_dbm(int bin) { return -(ZMK_SPLIT_ESB_NOISE_HIST_MIN + bin); }
+
+/* The level that pct percent of the n samples are at or below (dBm). */
+static int noise_pct(const uint16_t *hist, uint32_t n, uint32_t pct) {
+    uint32_t need = (n * pct + 99) / 100;
+    uint32_t acc = 0;
+
+    for (int b = ZMK_SPLIT_ESB_NOISE_HIST_BINS - 1; b > 0; b--) {
+        acc += hist[b];
+        if (acc >= need) {
+            return noise_dbm(b);
+        }
+    }
+    return noise_dbm(0);
+}
+
+/* Appends v in decimal, with sep before it if sep is not 0; returns the new
+ * length (unchanged if it would not fit with its terminating 0). */
+static size_t noise_put(char *buf, size_t len, size_t size, char sep, int v) {
+    char tmp[12];
+    size_t n = 0;
+    unsigned int u = v < 0 ? (unsigned int)-v : (unsigned int)v;
+
+    do {
+        tmp[n++] = '0' + u % 10;
+        u /= 10;
+    } while (u > 0);
+    if (v < 0) {
+        tmp[n++] = '-';
+    }
+    if (sep) {
+        tmp[n++] = sep;
+    }
+    if (len + n + 1 > size) {
+        return len;
+    }
+    while (n > 0) {
+        buf[len++] = tmp[--n];
+    }
+    buf[len] = '\0';
+    return len;
+}
+
+static size_t noise_put_str(char *buf, size_t len, size_t size, const char *s) {
+    size_t n = strlen(s);
+
+    if (len + n + 1 > size) {
+        return len;
+    }
+    memcpy(buf + len, s, n + 1);
+    return len + n;
+}
+
+/* Field f of a scanned channel, as logged: v= a= top= g90= g80= g70= */
+static int noise_scan_field(const struct zmk_split_esb_noise_scan *s, int f) {
+    switch (f) {
+    case 0:
+        return s->visits;
+    case 1:
+        return s->visits ? -(int)((s->mean_sum + s->visits / 2) / s->visits) : 0;
+    case 2:
+        return s->loudest ? -(int)s->loudest : 0;
+    case 3:
+        return s->ge90;
+    case 4:
+        return s->ge80;
+    default:
+        return s->ge70;
+    }
+}
+
+static void noise_log(void) {
+    static const char *const names[] = {"v=", " a=", " top=", " g90=", " g80=", " g70="};
+    static const uint8_t chs[2] = {CONFIG_ZMK_SPLIT_ESB_RF_CH,
+                                   CONFIG_ZMK_SPLIT_ESB_CENTRAL_RF_CH_2};
+    bool scan = ++noise_turn >= NOISE_SCAN_SUMMARIES;
+
+    if (scan) {
+        noise_turn = 0;
+    }
+    zmk_split_esb_noise_take(&noise_snap, scan);
+
+    /* per channel: windows, windows with a bad / a good CRC, samples, the
+     * levels 10/50/90/99 % of them are at or below, the loudest, and how
+     * many were -90, -80, -70 dBm or louder */
+    for (int i = 0; i < 2; i++) {
+        const struct zmk_split_esb_noise_listen *l = &noise_snap.listen[i];
+        uint32_t n = 0, ge90 = 0, ge80 = 0, ge70 = 0;
+        int top = 0;
+
+        for (int b = 0; b < ZMK_SPLIT_ESB_NOISE_HIST_BINS; b++) {
+            uint32_t c = l->hist[b];
+
+            if (c == 0) {
+                continue;
+            }
+            if (n == 0) {
+                top = noise_dbm(b);
+            }
+            n += c;
+            ge90 += noise_dbm(b) >= -90 ? c : 0;
+            ge80 += noise_dbm(b) >= -80 ? c : 0;
+            ge70 += noise_dbm(b) >= -70 ? c : 0;
+        }
+        LOG_INF("NOISE ch=%u w=%u ce=%u ok=%u n=%u p10=%d p50=%d p90=%d p99=%d top=%d "
+                "ge90=%u ge80=%u ge70=%u",
+                chs[i], l->windows, l->crc_err, l->crc_ok, n,
+                n ? noise_pct(l->hist, n, 10) : 0, n ? noise_pct(l->hist, n, 50) : 0,
+                n ? noise_pct(l->hist, n, 90) : 0, n ? noise_pct(l->hist, n, 99) : 0, top, ge90,
+                ge80, ge70);
+    }
+    if (!scan) {
+        return;
+    }
+
+    /* per scanned channel: visits, the mean level, the loudest sample, and
+     * the visits whose loudest sample was -90, -80, -70 dBm or louder */
+    LOG_INF("SCANC visits=%u missed=%u every=%u samples=%u", noise_snap.scan_visits,
+            noise_snap.scan_missed, CONFIG_ZMK_SPLIT_ESB_CENTRAL_NOISE_SCAN_EVERY,
+            ZMK_SPLIT_ESB_NOISE_SCAN_SAMPLES);
+    for (int c0 = 0; c0 < ZMK_SPLIT_ESB_NOISE_SCAN_CHS; c0 += NOISE_SCAN_PER_LINE) {
+        int cn = MIN(NOISE_SCAN_PER_LINE, ZMK_SPLIT_ESB_NOISE_SCAN_CHS - c0);
+        char line[240];
+        size_t len = 0;
+
+        line[0] = '\0';
+        for (int f = 0; f < (int)ARRAY_SIZE(names); f++) {
+            len = noise_put_str(line, len, sizeof(line), names[f]);
+            for (int c = 0; c < cn; c++) {
+                len = noise_put(line, len, sizeof(line), c ? ',' : 0,
+                                noise_scan_field(&noise_snap.scan[c0 + c], f));
+            }
+        }
+        LOG_INF("SCAN c=%d-%d %s", c0, c0 + cn - 1, line);
+    }
+}
+#endif /* defined(ZMK_SPLIT_ESB_NOISE) */
+
 static void summary_work_cb(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(summary_work, summary_work_cb);
 
@@ -965,6 +1112,9 @@ static void summary_work_cb(struct k_work *work) {
                 st.waits, st.forced, st.errors, st.rx[0][0], st.rx[0][1], st.rx[0][2],
                 st.rx[1][0], st.rx[1][1], st.rx[1][2]);
     }
+#endif
+#if defined(ZMK_SPLIT_ESB_NOISE)
+    noise_log();
 #endif
     LOG_INF("LAY env=%u ev=%u data=%u extra=%u br=%u ks=%u ord=%u",
             (unsigned int)sizeof(struct esb_event_envelope), (unsigned int)sizeof(zpe_t),

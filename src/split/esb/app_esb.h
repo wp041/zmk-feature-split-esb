@@ -100,6 +100,53 @@ struct zmk_split_esb_rx_ch_stats {
 };
 
 void zmk_split_esb_rx_ch_stats_get(struct zmk_split_esb_rx_ch_stats *out);
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_CENTRAL_NOISE)
+#define ZMK_SPLIT_ESB_NOISE 1
+/* RSSI samples are kept as the radio gives them: x is -x dBm. Bin b of a
+ * histogram holds -(ZMK_SPLIT_ESB_NOISE_HIST_MIN + b) dBm, the first bin also
+ * everything louder and the last everything quieter. */
+#define ZMK_SPLIT_ESB_NOISE_HIST_MIN 30
+#define ZMK_SPLIT_ESB_NOISE_HIST_BINS 90
+/* Scanned channels: 0..80, 2400..2480 MHz. */
+#define ZMK_SPLIT_ESB_NOISE_SCAN_CHS 81
+/* RSSI samples taken in one visit to a scanned channel. */
+#define ZMK_SPLIT_ESB_NOISE_SCAN_SAMPLES 8
+
+/* PRX: one of the two channels listened to in turn. */
+struct zmk_split_esb_noise_listen {
+    uint16_t windows; /* windows that ended on this channel */
+    uint16_t crc_err; /* ... in which a packet came with a bad CRC */
+    uint16_t crc_ok;  /* ... in which a packet came with a good CRC */
+    /* one sample as each window ended, taken while no packet was on the air */
+    uint16_t hist[ZMK_SPLIT_ESB_NOISE_HIST_BINS];
+};
+
+/* PRX: the visits to one scanned channel. */
+struct zmk_split_esb_noise_scan {
+    uint32_t mean_sum; /* sum over the visits of their mean sample (x) */
+    uint16_t visits;   /* visits with at least one sample */
+    /* visits whose loudest sample was -90, -80, -70 dBm or louder */
+    uint16_t ge90, ge80, ge70;
+    uint16_t loudest; /* loudest sample of all visits (x; 0: no visit) */
+};
+
+/* PRX: counts since they were last taken. */
+struct zmk_split_esb_noise {
+    /* 0: ZMK_SPLIT_ESB_RF_CH, 1: ZMK_SPLIT_ESB_CENTRAL_RF_CH_2 */
+    struct zmk_split_esb_noise_listen listen[2];
+    struct zmk_split_esb_noise_scan scan[ZMK_SPLIT_ESB_NOISE_SCAN_CHS];
+    uint16_t scan_visits; /* visits begun */
+    uint16_t scan_missed; /* ... that got no sample */
+};
+
+/* Copies the counts of the two channels out and starts them again from zero;
+ * with scan, those of the scan too (else out->scan and the scan_ fields are
+ * left as they are). */
+void zmk_split_esb_noise_take(struct zmk_split_esb_noise *out, bool scan);
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_CENTRAL_NOISE) */
+#elif IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_CENTRAL_NOISE)
+#error "ZMK_SPLIT_ESB_CENTRAL_NOISE needs ZMK_SPLIT_ESB_CENTRAL_RF_CH_2 (it measures as the windows end)"
 #endif
 
 #endif

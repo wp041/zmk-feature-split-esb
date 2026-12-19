@@ -125,6 +125,31 @@ config ZMK_SPLIT_ESB_CENTRAL_SILENT_RELEASE_MS
       this far above that. A key released this way that is still held when
       the peripheral is heard again stays up until it is pressed again.
 
+config ZMK_SPLIT_ESB_CENTRAL_NOISE
+    bool "Central: measure what the radio hears while no packet comes (log: NOISE, SCAN)"
+    depends on ZMK_SPLIT_ROLE_CENTRAL && ZMK_SPLIT_ESB_DIAG
+    help
+      Tells a channel with noise on it from a peripheral that is only weak.
+      Needs ZMK_SPLIT_ESB_CENTRAL_RF_CH_2: it measures as the windows end.
+      As each window ends, the central takes one RSSI sample on that
+      channel (only when no packet is on the air) and notes whether a packet
+      came in the window with a bad CRC, or with a good one. Every
+      ZMK_SPLIT_ESB_CENTRAL_NOISE_SCAN_EVERY windows it also listens for
+      about 0.15 ms on the next of the channels 0..80 (2400..2480 MHz), in
+      turn, between two windows. It never sends on a scanned channel.
+      With every diagnostic summary it logs one NOISE line per channel, and
+      with every sixth one SCANC and SCAN lines for the scanned channels.
+
+config ZMK_SPLIT_ESB_CENTRAL_NOISE_SCAN_EVERY
+    int "Central: windows from one scan visit to the next (0: no scan)"
+    default 20
+    range 0 1000
+    depends on ZMK_SPLIT_ESB_CENTRAL_NOISE
+    help
+      With windows of 2 ms, 20 makes a visit every 40 ms: each of the 81
+      channels about every 3.3 s, about 18 times a minute. The central does
+      not hear the peripherals while it visits, so keep the visits rare.
+
 config ZMK_SPLIT_ESB_RF_CH_HOP_CH_MIN
     int "Minimum of RF channel offset for 2Mbps ESB (2400 MHz + value)"
     default 5

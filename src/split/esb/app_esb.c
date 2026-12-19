@@ -200,6 +200,163 @@ static void rx_ch_count(uint8_t pipe) {
     rx_ch_stats.rx[rx_ch_idx & 1][MIN(pipe, ZMK_SPLIT_ESB_RX_CH_PIPES - 1)]++;
 }
 
+#if defined(ZMK_SPLIT_ESB_NOISE)
+/*
+ * PRX: what the radio hears while no packet comes, to tell a channel with
+ * noise on it from a signal that is only weak.
+ * - As each window ends: one RSSI sample on its channel (when the radio is
+ *   receiving and no packet is on the air), and whether a packet came in the
+ *   window with a bad CRC, or with a good one. The ESB driver never reads or
+ *   clears the radio's CRCERROR and CRCOK events, so they tell it.
+ * - Every CONFIG_ZMK_SPLIT_ESB_CENTRAL_NOISE_SCAN_EVERY windows, between two
+ *   windows: a visit of about 0.15 ms to the next of the channels 0..80, in
+ *   turn. The short that would send an ACK is turned off there, so the radio
+ *   never sends on a scanned channel.
+ * All of it runs in rx_ch_timer_cb() with the RADIO IRQ disabled.
+ */
+#define NOISE_RSSI_POLLS 256 /* a sample takes 0.25 us: a few looks */
+#define NOISE_RX_WAIT_US 200 /* the radio receives about 40 us after it is started */
+#define NOISE_SETTLE_US 16   /* and its RSSI settles about 15 us after that */
+#define NOISE_SCAN_GAP_US 6
+
+static struct zmk_split_esb_noise noise;
+static uint8_t noise_scan_ch;
+static uint16_t noise_scan_wait;
+
+static void noise_inc(uint16_t *v) {
+    if (*v < UINT16_MAX) {
+        (*v)++;
+    }
+}
+
+/* With the radio receiving: one RSSI sample (x: -x dBm), 0 if none came. */
+static uint8_t noise_sample(void) {
+    nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_RSSIEND);
+    nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_RSSISTART);
+    for (int i = 0; i < NOISE_RSSI_POLLS; i++) {
+        if (nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_RSSIEND)) {
+            nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_RSSIEND);
+            return (uint8_t)nrf_radio_rssi_sample_get(NRF_RADIO);
+        }
+    }
+    return 0;
+}
+
+/* The window on rx_chs[idx] ends, and no packet is on the air. */
+static void noise_window_end(uint8_t idx) {
+    struct zmk_split_esb_noise_listen *l = &noise.listen[idx & 1];
+
+    noise_inc(&l->windows);
+    if (nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_CRCERROR)) {
+        noise_inc(&l->crc_err);
+    }
+    if (nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_CRCOK)) {
+        noise_inc(&l->crc_ok);
+    }
+    if (nrf_radio_state_get(NRF_RADIO) == NRF_RADIO_STATE_RX) {
+        uint8_t x = noise_sample();
+
+        if (x) {
+            noise_inc(&l->hist[MIN(MAX(x, ZMK_SPLIT_ESB_NOISE_HIST_MIN) -
+                                       ZMK_SPLIT_ESB_NOISE_HIST_MIN,
+                                   ZMK_SPLIT_ESB_NOISE_HIST_BINS - 1)]);
+        }
+    }
+}
+
+/* A window starts: its CRC marks are its own. */
+static void noise_window_start(void) {
+    nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_CRCERROR);
+    nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_CRCOK);
+}
+
+#if CONFIG_ZMK_SPLIT_ESB_CENTRAL_NOISE_SCAN_EVERY > 0
+/* Between two windows, with the ESB driver idle: receive on the next scanned
+ * channel for a moment. Leaves the driver idle. */
+static void noise_scan_visit(void) {
+    uint8_t ch = noise_scan_ch;
+    struct zmk_split_esb_noise_scan *s = &noise.scan[ch];
+    uint8_t n = 0;
+    uint8_t loudest = UINT8_MAX;
+    uint16_t sum = 0;
+
+    noise_scan_ch = (ch + 1) % ZMK_SPLIT_ESB_NOISE_SCAN_CHS;
+    noise_inc(&noise.scan_visits);
+    if (esb_set_rf_channel(ch) != 0 || esb_start_rx() != 0) {
+        noise_inc(&noise.scan_missed);
+        return;
+    }
+    irq_disable(RADIO_IRQn); /* esb_start_rx() enabled it */
+    /* A packet that came here would leave the radio idle in RXIDLE: never
+     * answer it, and never let the radio stop by itself, which
+     * esb_stop_rx() below could wait on. */
+    nrf_radio_shorts_disable(NRF_RADIO,
+                             NRF_RADIO_SHORT_END_DISABLE_MASK | NRF_RADIO_SHORT_DISABLED_TXEN_MASK);
+
+    for (int t = 0; t < NOISE_RX_WAIT_US && nrf_radio_state_get(NRF_RADIO) != NRF_RADIO_STATE_RX;
+         t++) {
+        k_busy_wait(1);
+    }
+    if (nrf_radio_state_get(NRF_RADIO) == NRF_RADIO_STATE_RX) {
+        k_busy_wait(NOISE_SETTLE_US);
+        for (int i = 0; i < ZMK_SPLIT_ESB_NOISE_SCAN_SAMPLES; i++) {
+            if (i > 0) {
+                k_busy_wait(NOISE_SCAN_GAP_US);
+            }
+            if (nrf_radio_state_get(NRF_RADIO) != NRF_RADIO_STATE_RX) {
+                break; /* a packet ended here */
+            }
+            uint8_t x = noise_sample();
+
+            if (x) {
+                n++;
+                sum += x;
+                loudest = MIN(loudest, x);
+            }
+        }
+    }
+    esb_stop_rx();
+
+    if (n == 0) {
+        noise_inc(&noise.scan_missed);
+        return;
+    }
+    noise_inc(&s->visits);
+    s->mean_sum += (sum + n / 2) / n;
+    if (s->loudest == 0 || loudest < s->loudest) {
+        s->loudest = loudest;
+    }
+    if (loudest <= 90) {
+        noise_inc(&s->ge90);
+    }
+    if (loudest <= 80) {
+        noise_inc(&s->ge80);
+    }
+    if (loudest <= 70) {
+        noise_inc(&s->ge70);
+    }
+}
+#endif /* CONFIG_ZMK_SPLIT_ESB_CENTRAL_NOISE_SCAN_EVERY > 0 */
+
+void zmk_split_esb_noise_take(struct zmk_split_esb_noise *out, bool scan) {
+    unsigned int key = irq_lock(); /* holds off the timer */
+
+    memcpy(out->listen, noise.listen, sizeof(noise.listen));
+    memset(noise.listen, 0, sizeof(noise.listen));
+    irq_unlock(key);
+    if (scan) {
+        key = irq_lock();
+        memcpy(out->scan, noise.scan, sizeof(noise.scan));
+        memset(noise.scan, 0, sizeof(noise.scan));
+        out->scan_visits = noise.scan_visits;
+        out->scan_missed = noise.scan_missed;
+        noise.scan_visits = 0;
+        noise.scan_missed = 0;
+        irq_unlock(key);
+    }
+}
+#endif /* defined(ZMK_SPLIT_ESB_NOISE) */
+
 static void rx_ch_timer_cb(struct k_timer *timer) {
     if (!m_active || m_mode != APP_ESB_MODE_PRX) {
         return; /* zmk_split_esb_set_enable() starts it again */
@@ -216,12 +373,21 @@ static void rx_ch_timer_cb(struct k_timer *timer) {
         rx_ch_stats.forced++;
     }
     rx_ch_waits = 0;
+#if defined(ZMK_SPLIT_ESB_NOISE)
+    noise_window_end(rx_ch_idx);
+#endif
 
     uint8_t next = rx_ch_idx ^ 1;
     int err = esb_stop_rx();
     if (err == -EINVAL && esb_is_idle()) {
         err = 0; /* not receiving (a start failed before): start on the next channel */
     }
+#if defined(ZMK_SPLIT_ESB_NOISE) && CONFIG_ZMK_SPLIT_ESB_CENTRAL_NOISE_SCAN_EVERY > 0
+    if (err == 0 && ++noise_scan_wait >= CONFIG_ZMK_SPLIT_ESB_CENTRAL_NOISE_SCAN_EVERY) {
+        noise_scan_wait = 0;
+        noise_scan_visit();
+    }
+#endif
     if (err == 0) {
         err = esb_set_rf_channel(rx_chs[next]);
     }
@@ -229,6 +395,9 @@ static void rx_ch_timer_cb(struct k_timer *timer) {
         rx_ch_idx = next;
         /* left over from the last packet (esb_start_rx() clears ADDRESS) */
         nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_END);
+#if defined(ZMK_SPLIT_ESB_NOISE)
+        noise_window_start();
+#endif
         err = esb_start_rx(); /* enables the RADIO IRQ again */
     }
     if (err == 0) {
