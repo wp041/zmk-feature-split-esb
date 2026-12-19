@@ -226,9 +226,32 @@ static bool in_acc_has;
 static bool in_waiting;
 static uint16_t in_waiting_id;
 static uint32_t in_waiting_since;
+/* k_uptime_ticks() when the newest trackball message was queued */
+static int64_t in_last_queued;
 
 static void in_flush_work_cb(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(in_flush_work, in_flush_work_cb);
+
+/* Ticks until the next trackball message may be queued, for
+ * CONFIG_ZMK_SPLIT_ESB_INPUT_MIN_INTERVAL_MS; 0: now. Called with in_lock
+ * held. */
+static k_ticks_t in_gap_left_locked(void) {
+#if CONFIG_ZMK_SPLIT_ESB_INPUT_MIN_INTERVAL_MS > 0
+    int64_t interval = (int64_t)k_ms_to_ticks_ceil64(CONFIG_ZMK_SPLIT_ESB_INPUT_MIN_INTERVAL_MS);
+    int64_t since = k_uptime_ticks() - in_last_queued;
+    if (since >= 0 && since < interval) {
+        return (k_ticks_t)(interval - since);
+    }
+#endif
+    return 0;
+}
+
+/* Runs the flush when the motion added up may go: when the interval is over,
+ * or at once. Rescheduled, not scheduled: a fallback look set for later must
+ * not hold the motion back. */
+static void in_flush_at(k_ticks_t gap) {
+    k_work_reschedule(&in_flush_work, gap > 0 ? K_TICKS(gap) : K_NO_WAIT);
+}
 
 static bool is_xy_event(const struct zmk_split_transport_peripheral_event *ev) {
     return ev->type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_INPUT_EVENT &&
@@ -238,13 +261,14 @@ static bool is_xy_event(const struct zmk_split_transport_peripheral_event *ev) {
 }
 
 /* Queues the motion added up so far as one message: with force even while
- * another one waits for the radio, never into the room kept for keys.
- * Returns -EBUSY if the motion has to wait. Called with in_lock held. */
+ * another one waits for the radio or the shortest interval is not over,
+ * never into the room kept for keys. Returns -EBUSY if the motion has to
+ * wait. Called with in_lock held. */
 static int in_flush_locked(bool force) {
     if (!in_acc_has) {
         return 0;
     }
-    if ((in_waiting && !force) || !input_has_room()) {
+    if ((!force && (in_waiting || in_gap_left_locked() > 0)) || !input_has_room()) {
         return -EBUSY;
     }
 
@@ -270,6 +294,7 @@ static int in_flush_locked(bool force) {
         in_waiting = true;
         in_waiting_id = id;
         in_waiting_since = k_uptime_get_32();
+        in_last_queued = k_uptime_ticks();
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
         zmk_split_esb_diag_inc(DIAG_IN_SENT);
 #endif
@@ -284,10 +309,14 @@ static void in_flush_work_cb(struct k_work *work) {
     }
     in_flush_locked(false);
     bool left = in_acc_has;
+    /* held back by the shortest interval alone: go when it is over */
+    k_ticks_t gap = (left && !in_waiting) ? in_gap_left_locked() : 0;
     k_spin_unlock(&in_lock, key);
 
     begin_tx();
-    if (left) {
+    if (gap > 0) {
+        in_flush_at(gap);
+    } else if (left) {
         k_work_schedule(&in_flush_work, K_MSEC(IN_RETRY_MS));
     }
 }
@@ -312,15 +341,21 @@ static int report_xy_event(const struct zmk_split_transport_peripheral_event *ev
     in_acc_y = CLAMP(in_acc_y + y, -INT16_MAX, INT16_MAX);
     in_acc_has = in_acc_x != 0 || in_acc_y != 0;
     int ret = in_flush_locked(false);
+    k_ticks_t gap = (ret == -EBUSY && !in_waiting) ? in_gap_left_locked() : 0;
     k_spin_unlock(&in_lock, key);
 
     if (ret == -EBUSY) {
-        /* sent with the next message; look again in a moment in case no
-         * hook call comes first */
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ESB_DIAG)
         zmk_split_esb_diag_inc(DIAG_IN_MERGED);
 #endif
-        k_work_schedule(&in_flush_work, K_MSEC(IN_RETRY_MS));
+        if (gap > 0) {
+            /* held back by the shortest interval alone: go when it is over */
+            in_flush_at(gap);
+        } else {
+            /* sent with the next message; look again in a moment in case no
+             * hook call comes first */
+            k_work_schedule(&in_flush_work, K_MSEC(IN_RETRY_MS));
+        }
         ret = 0;
     }
     return ret;
@@ -610,14 +645,16 @@ static void tx_hook(app_esb_tx_result_t result, uint16_t msg_id, const uint8_t *
     }
     if (left_queue && in_waiting) {
         bool flush = false;
+        k_ticks_t gap = 0;
         k_spinlock_key_t key = k_spin_lock(&in_lock);
         if (in_waiting && id_reached(msg_id, in_waiting_id)) {
             in_waiting = false;
             flush = in_acc_has;
+            gap = in_gap_left_locked();
         }
         k_spin_unlock(&in_lock, key);
         if (flush) {
-            k_work_reschedule(&in_flush_work, K_NO_WAIT);
+            in_flush_at(gap);
         }
     }
 #endif

@@ -198,6 +198,24 @@ config ZMK_SPLIT_ESB_INPUT_COALESCE_XY_CODE
     help
         2 is INPUT_REL_Z, the z-code of &zip_xyz.
 
+config ZMK_SPLIT_ESB_INPUT_MIN_INTERVAL_MS
+    int "Peripheral: shortest time between two trackball messages (ms)"
+    default 0
+    range 0 50
+    depends on ZMK_SPLIT_ESB_INPUT_COALESCE
+    help
+        0 sends trackball motion as fast as the radio takes it: about 700
+        messages a second at 1 Mbps while the ball turns. Every half sends
+        on the same channel and the central hears only one of them at a
+        time, so the other half's messages then run into the trackball's
+        and are lost far more often.
+        Above 0, a trackball message waits until at least this long after
+        the one before it, and the motion that comes in meanwhile is added
+        up into it (4: at most 250 messages a second). No motion is lost:
+        what is added up when the ball stops goes out when the time is over.
+        A key event still goes out at once, with the motion added up before
+        it sent right before it.
+
 config ZMK_SPLIT_ESB_BITRATE_1MBPS
     bool "Send at 1 Mbps instead of 2 Mbps"
     default n
